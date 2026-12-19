@@ -1055,8 +1055,9 @@ mod tests {
 
     #[test]
     fn rejects_non_next_asset_url() {
-        let download_url = UpdateDownloadSource::Cnb
-            .rewrite_download_url("https://github.com/t8y2/dbx/releases/download/v0.5.39/DBX_0.5.39_aarch64.dmg");
+        let download_url = UpdateDownloadSource::Cnb.rewrite_download_url(
+            "https://github.com/xue-ding-e/DBX-Next/releases/download/v0.5.39/DBX_0.5.39_aarch64.dmg",
+        );
         assert!(download_url.is_err());
     }
 
