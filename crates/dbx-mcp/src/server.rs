@@ -335,6 +335,14 @@ pub struct PeekMessagesRequest {
     pub partition: Option<i32>,
     #[schemars(description = "Non-negative offset, required only for start_position=offset", extend("type" = "integer"))]
     pub offset: Option<i64>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub end_timestamp: Option<i64>,
+    #[serde(default)]
+    pub sort_order: Option<String>,
+    #[serde(default)]
+    pub keyword: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2470,6 +2478,10 @@ impl DbxMcpServer {
                 start_position: Some(start_position),
                 partition: request.partition,
                 offset: request.offset,
+                timestamp: request.timestamp,
+                end_timestamp: request.end_timestamp,
+                sort_order: request.sort_order,
+                keyword: request.keyword,
             };
             match self.backend.peek_messages(&resolved.connection, topic, count, options).await {
                 Ok(result) => text(format_peek_messages_result(result, count as usize)),
