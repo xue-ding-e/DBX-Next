@@ -56,7 +56,7 @@ function buttonTagsForClick(handler: string): string[] {
 describe("offline Agent export transport contract", () => {
   it("routes preview and export through the Tauri desktop backend", () => {
     expect(functionBody(tauri, "previewAgentOfflineExport")).toContain('invoke("preview_agent_offline_export")');
-    expect(functionBody(tauri, "exportAgentsOffline")).toContain('invoke("export_agents_offline", { path, driverKeys })');
+    expect(functionBody(tauri, "exportAgentsOffline")).toContain('invoke("export_agents_offline", { path, driverKeys, includeJres })');
     expect(tauriRegistry).toContain("commands::agents::preview_agent_offline_export,");
     expect(tauriRegistry).toContain("commands::agents::export_agents_offline,");
     expect(api).toContain('previewAgentOfflineExport = forward("previewAgentOfflineExport")');
@@ -84,6 +84,16 @@ describe("offline Agent export transport contract", () => {
     expect(exportButton).toContain(':disabled="agentExportImportBlocked"');
     expect(importButton).toContain(':disabled="agentExportImportBlocked"');
     expect(driverStore.indexOf(exportButton)).toBeLessThan(driverStore.indexOf(importButton));
+  });
+
+  it("opens the local driver picker in the click gesture and checks blockers before uploading", () => {
+    const handler = sourceSection(driverStore, "async function importDriverFile", "\n\nasync function reinstallJre");
+    const pick = handler.indexOf("await chooseWebFile(");
+    const check = handler.indexOf("await api.checkAgentUpdateBlockers(");
+    expect(pick).toBeGreaterThan(0);
+    expect(check).toBeGreaterThan(pick);
+    expect(handler.indexOf("await api.importAgentDriver(")).toBeGreaterThan(check);
+    expect(handler.indexOf("await api.importAgentsFromZip(")).toBeGreaterThan(check);
   });
 
   it("shares one busy contract across export, import, driver, and JRE package actions", () => {

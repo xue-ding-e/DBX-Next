@@ -1,6 +1,7 @@
 import type { BinaryHexViewRow } from "@/lib/dataGrid/binaryHexViewer";
 import { buildBinaryHexViewRows } from "@/lib/dataGrid/binaryHexViewer";
 import { decodeJsonUnicodeEscapes, formatJsonSource, isLosslessJsonNumber, parseJsonPreservingLargeNumbers } from "@/lib/common/safeJsonFormat";
+import { formatLooseJsonText } from "@/lib/common/looseJsonFormat";
 import type { RedisBlob, RedisCollectionPage, RedisHashItem, RedisListItem, RedisSetItem, RedisValue, RedisZsetItem } from "@/lib/backend/api";
 import { decodeMsgpack, decodePhpSerialized, decodePickle, isPickleMagic, parseJavaSerializedDetail, type RedisJavaSerializedDetail, type RedisMsgpackDetail, type RedisPhpSerializedDetail, type RedisPickleDetail } from "@/lib/redis/codec";
 
@@ -43,6 +44,12 @@ export interface RedisMemberDetail {
   binaryText: string;
   format: RedisMemberDetailFormat;
   json?: RedisJsonDetail;
+  /**
+   * JSON-shaped text that strict JSON rejects (e.g. Fastjson `1L`, issue #14384),
+   * re-indented for a read-only view. Set only when `json` is not; it has no
+   * parsed value, so it cannot be edited or converted to YAML/XML.
+   */
+  looseJsonText?: string;
   javaSerialized?: RedisJavaSerializedDetail;
   pickle?: RedisPickleDetail;
   msgpack?: RedisMsgpackDetail;
@@ -62,6 +69,7 @@ export interface RedisJsonDetail {
   rawText: string;
   formattedText: string;
   value: unknown;
+  serializedLevel?: number;
 }
 
 export type RedisJsonDraftNormalizationResult =
@@ -116,12 +124,22 @@ export function redisBlobDisplayText(blob: RedisBlob): string {
   return sanitizeRedisDisplayText(redisBlobRawText(blob));
 }
 
+export function redisBlobDisplayPreview(blob: RedisBlob): string {
+  // Decode only a base64-aligned prefix for a single-line collection preview.
+  const maxBase64Chars = 512;
+  if (blob.raw_base64.length <= maxBase64Chars) return redisBlobDisplayText(blob);
+  const bytes = base64ToBytes(blob.raw_base64.slice(0, maxBase64Chars));
+  const text = blob.encoding === "binary" ? null : decodeUtf8Bytes(bytes, true);
+  return `${sanitizeRedisDisplayText(text ?? escapeRedisBytes(bytes))}…`;
+}
+
 export function formatRedisMemberDetail(value: unknown, options: RedisMemberDetailOptions = {}): RedisMemberDetail {
   if (isRedisBlob(value)) return formatRedisBlobDetail(value, options);
 
   if (typeof value === "string") {
     const bytes = new TextEncoder().encode(value);
     const json = options.allowJsonText ? (parseRedisJsonDetail(value) ?? undefined) : undefined;
+    const looseJsonText = options.allowJsonText && !json ? (formatLooseJsonText(value) ?? undefined) : undefined;
     const extra = detectStructuredCodecs(bytes);
     const textFormats: RedisValueFormat[] = ["utf8", "ascii", "binary"];
     const extraFormats: RedisValueFormat[] = json ? JSON_DERIVED_FORMATS : [];
@@ -134,6 +152,7 @@ export function formatRedisMemberDetail(value: unknown, options: RedisMemberDeta
       binaryText: binaryBytesToText(bytes),
       format: "text",
       json,
+      looseJsonText,
       javaSerialized: extra.javaSerialized,
       pickle: extra.pickle,
       msgpack: extra.msgpack,
@@ -351,12 +370,40 @@ export function parseRedisJsonDetail(value: unknown): RedisJsonDetail | null {
   try {
     // Pretty-print from source tokens so duplicate members and number spellings
     // stay intact when Redis string/hash values open in the JSON editor.
-    const formattedText = formatJsonSource(trimmed, 2);
-    const parsed = parseJsonPreservingLargeNumbers(trimmed);
+    let formattedText = formatJsonSource(trimmed, 2);
+    let parsed = parseJsonPreservingLargeNumbers(trimmed);
+    let serializedLevel = 0;
+
+    // Issue #11636: Support serialized JSON strings (e.g. "\"{\\\"abc\\\":\\\"\\\"}\"")
+    // produced by object mappers / serializers. Unwrap into a structured JSON container
+    // so it formats as an expandable object/array tree rather than an escaped scalar.
+    while (typeof parsed === "string") {
+      const innerTrimmed = parsed.trim();
+      if (!innerTrimmed.startsWith("{") && !innerTrimmed.startsWith("[") && !innerTrimmed.startsWith('"')) {
+        break;
+      }
+      try {
+        const nextFormatted = formatJsonSource(innerTrimmed, 2);
+        const nextParsed = parseJsonPreservingLargeNumbers(innerTrimmed);
+        if (typeof nextParsed === "string") {
+          const nextTrimmed = nextParsed.trim();
+          if (!nextTrimmed.startsWith("{") && !nextTrimmed.startsWith("[")) {
+            break;
+          }
+        }
+        formattedText = nextFormatted;
+        parsed = nextParsed;
+        serializedLevel += 1;
+      } catch {
+        break;
+      }
+    }
+
     return {
       rawText: value,
       formattedText,
       value: parsed,
+      ...(serializedLevel > 0 ? { serializedLevel } : {}),
     };
   } catch {
     return null;
@@ -366,11 +413,16 @@ export function parseRedisJsonDetail(value: unknown): RedisJsonDetail | null {
 /**
  * Validates a JSON editor draft and produces the compact text Redis should
  * store. Source-preserving minification keeps high-precision numbers and
- * duplicate object members intact.
+ * duplicate object members intact. When serializedLevel > 0 (issue #11636),
+ * wraps the compact text back into the expected serialized string representation.
  */
-export function normalizeRedisJsonDraft(text: string): RedisJsonDraftNormalizationResult {
+export function normalizeRedisJsonDraft(text: string, serializedLevel = 0): RedisJsonDraftNormalizationResult {
   try {
-    return { ok: true, compactText: formatJsonSource(text) };
+    let compactText = formatJsonSource(text);
+    for (let i = 0; i < serializedLevel; i += 1) {
+      compactText = JSON.stringify(compactText);
+    }
+    return { ok: true, compactText };
   } catch {
     return { ok: false, error: "invalid_json" };
   }
@@ -459,6 +511,40 @@ export function preferredRedisValueFormat(value: unknown, preferred?: RedisValue
   const detail = formatRedisMemberDetail(value, options);
   if (preferred && detail.availableFormats.includes(preferred) && shouldReuseRedisValueFormatPreference(detail, preferred)) return preferred;
   return detail.defaultFormat;
+}
+
+/**
+ * Issue #10922: a string payload that parses into a JSON object or array opens
+ * pretty-printed instead of raw, matching RedisInsight. `stored` is the
+ * persisted format preference; null means the user never pinned a format, so
+ * detection wins. Scalar JSON ("123", "\"text\"") renders identically in both
+ * views, so it never triggers the switch.
+ */
+export function autoRedisValueFormat(detail: RedisMemberDetail, stored: RedisValueFormat | null): RedisValueFormat {
+  if (stored != null && shouldReuseRedisValueFormatPreference(detail, stored)) return stored;
+  if (stored == null && (isRedisJsonContainerValue(detail.json?.value) || detail.looseJsonText != null)) return "json";
+  return detail.defaultFormat;
+}
+
+export function isRedisJsonContainerValue(value: unknown): boolean {
+  return typeof value === "object" && value !== null;
+}
+
+/**
+ * Codec that `formatRedisMemberDetail` already decoded for this payload, or
+ * null. Java serialization, Pickle, and PHP serialization have deterministic
+ * magic prefixes; Protobuf is deliberately excluded because without a schema
+ * its wire format matches too many byte strings. Msgpack has no magic prefix
+ * -- any single byte is a valid msgpack scalar -- so its detection
+ * additionally requires the decoded value to be a container, matching the
+ * JSON auto-format guard above.
+ */
+export function detectedRedisStructuredCodec(detail: RedisMemberDetail): RedisValueCodec | null {
+  if (detail.javaSerialized) return "javaserialize";
+  if (detail.pickle) return "pickle";
+  if (detail.msgpack && isRedisJsonContainerValue(detail.msgpack.value)) return "msgpack";
+  if (detail.phpSerialized) return "phpserialize";
+  return null;
 }
 
 export function canRenderRedisValueFormat(detail: RedisMemberDetail, format: RedisValueFormat): boolean {
@@ -598,7 +684,7 @@ export function redisValuePreview(value: RedisValue): string {
     }
     case "hash": {
       const first = value.data.items[0];
-      return first ? previewText(`${redisBlobRawText(first.field)} ${redisBlobRawText(first.value)}`) : "";
+      return first ? previewText(`${redisBlobDisplayPreview(first.field)} ${redisBlobDisplayPreview(first.value)}`) : "";
     }
     case "zset": {
       const first = value.data.items[0];
@@ -710,6 +796,7 @@ function formatRedisBlobDetail(blob: RedisBlob, options: RedisMemberDetailOption
   const extra = detectStructuredCodecs(bytes);
   const defaultFormat: RedisValueFormat = strictUtf8Text != null ? "utf8" : "hex";
   const json = options.allowJsonText && strictUtf8Text != null ? (parseRedisJsonDetail(strictUtf8Text) ?? undefined) : undefined;
+  const looseJsonText = options.allowJsonText && strictUtf8Text != null && !json ? (formatLooseJsonText(strictUtf8Text) ?? undefined) : undefined;
   const textFormats: RedisValueFormat[] = strictUtf8Text != null ? ["utf8", "ascii", "binary"] : ["binary"];
   const extraFormats: RedisValueFormat[] = json ? JSON_DERIVED_FORMATS : [];
   return {
@@ -721,6 +808,7 @@ function formatRedisBlobDetail(blob: RedisBlob, options: RedisMemberDetailOption
     binaryText,
     format: "text",
     json,
+    looseJsonText,
     javaSerialized: extra.javaSerialized,
     pickle: extra.pickle,
     msgpack: extra.msgpack,
@@ -794,9 +882,9 @@ function escapeRedisBytes(bytes: Uint8Array): string {
   return output;
 }
 
-function decodeUtf8Bytes(bytes: Uint8Array): string | null {
+function decodeUtf8Bytes(bytes: Uint8Array, stream = false): string | null {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream });
   } catch {
     return null;
   }

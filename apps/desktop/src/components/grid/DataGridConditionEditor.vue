@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, useId, watch, type CSSProperties } from "vue";
 import { ChevronDown, X } from "@lucide/vue";
+import CompletionFieldLabel from "@/components/ui/CompletionFieldLabel.vue";
+import KeyCap from "@/components/ui/KeyCap.vue";
 import { completeDataGridConditionQuote, useDataGridConditionEditor, type DataGridConditionColumnOption, type DataGridConditionSuggestion, type DataGridConditionSuggestionProvider } from "@/composables/useDataGridConditionEditor";
 import { tokenizeDataGridCondition, type DataGridConditionTokenType } from "@/lib/dataGrid/dataGridConditionHighlight";
-import { getDataGridConditionSuggestionPosition, getDataGridConditionSuggestionPreferredWidth } from "@/lib/dataGrid/dataGridConditionSuggestionPosition";
+import { CONDITION_SUGGESTION_MAX_WIDTH, getDataGridConditionSuggestionPosition, getDataGridConditionSuggestionPreferredWidth } from "@/lib/dataGrid/dataGridConditionSuggestionPosition";
 import type { DataGridConditionHistoryKind, DataGridConditionHistoryScope } from "@/lib/dataGrid/dataGridConditionHistory";
+import type { DatabaseType } from "@/types/database";
 
 const props = withDefaults(
   defineProps<{
@@ -16,6 +19,7 @@ const props = withDefaults(
     historyEmptyText?: string;
     historyNoMatchesText?: string;
     identifierQuote?: string;
+    databaseType?: DatabaseType;
     suggestionProvider?: DataGridConditionSuggestionProvider;
     suggestionDebounceMs?: number;
     disabled?: boolean;
@@ -80,6 +84,7 @@ const editor = useDataGridConditionEditor({
   selectionStart,
   selectionEnd,
   identifierQuote: () => props.identifierQuote,
+  databaseType: () => props.databaseType,
   columns: () => props.columns,
   historyScope: () => props.historyScope,
   suggestionProvider: props.suggestionProvider,
@@ -119,12 +124,16 @@ function onEditorScroll(event: Event) {
   if (target === overlayRef.value) {
     expandedHighlightScrollLeft.value = target.scrollLeft;
     expandedHighlightScrollTop.value = target.scrollTop;
+    syncExpandedHighlightScrollbar();
   } else {
     collapsedHighlightScrollLeft.value = target.scrollLeft;
   }
 }
 const emptyHistoryText = computed(() => (modelValue.value.trim() ? props.historyNoMatchesText : props.historyEmptyText));
 const activeSuggestionId = computed(() => (editor.highlightedIndex.value >= 0 ? `${suggestionListId}-${editor.highlightedIndex.value}` : undefined));
+// Tab accepts the highlighted suggestion, or the first one when nothing is
+// highlighted yet, so the keycap marks that same row.
+const acceptTargetIndex = computed(() => Math.max(0, editor.highlightedIndex.value));
 const suggestionPreferredWidth = computed(() => getDataGridConditionSuggestionPreferredWidth(editor.suggestions.value));
 const suggestionStyle = computed<CSSProperties>(() => ({
   left: `${suggestionPosition.value.left}px`,
@@ -179,7 +188,8 @@ function measureExpandedHeight(input: HTMLTextAreaElement, rect: typeof expanded
   const contentHeight = probe.scrollHeight;
   probe.remove();
   const availableHeight = Math.max(56, window.innerHeight - input.getBoundingClientRect().top - 12);
-  return Math.min(Math.max(56, lineHeight * 2.5, contentHeight), Math.min(260, availableHeight));
+  const verticalInsets = Math.ceil(rect.inputTop) + 4;
+  return Math.min(Math.max(56, lineHeight * 2.5, contentHeight + verticalInsets), Math.min(260, availableHeight));
 }
 
 function maxExpandedHeight() {
@@ -193,10 +203,16 @@ function fitExpandedHeightToOverlay() {
   if (!overlay) return;
   const overflow = overlay.scrollHeight - overlay.clientHeight;
   if (overflow > 4) {
-    expandedHeight.value = Math.min(maxExpandedHeight(), expandedHeight.value + overflow);
+    const nextHeight = Math.min(maxExpandedHeight(), expandedHeight.value + overflow);
+    if (nextHeight !== expandedHeight.value) {
+      expandedHeight.value = nextHeight;
+      void nextTick(syncExpandedHighlightScrollbar);
+      return;
+    }
   } else if (overflow <= 0) {
     overlay.scrollTop = 0;
   }
+  syncExpandedHighlightScrollbar();
 }
 
 function syncExpandedHighlightScrollbar() {
@@ -207,11 +223,7 @@ function syncExpandedHighlightScrollbar() {
 }
 
 function syncExpandedLayout() {
-  syncExpandedHighlightScrollbar();
-  // Re-fit once the compensation has been applied: the highlight layer now
-  // wraps exactly like the textarea, so the pane can size itself to the real
-  // content height instead of leaving a scrollbar that only the textarea sees.
-  void nextTick(fitExpandedHeightToOverlay);
+  fitExpandedHeightToOverlay();
 }
 
 function measureExpandedRect(input: HTMLTextAreaElement) {
@@ -248,7 +260,7 @@ function updateSuggestionPosition() {
     suggestionPosition.value = getDataGridConditionSuggestionPosition(suggestionAnchor, {
       viewportWidth: window.innerWidth,
       preferredWidth: suggestionPreferredWidth.value,
-      maxWidth: suggestionPreferredWidth.value === undefined ? undefined : 520,
+      maxWidth: suggestionPreferredWidth.value === undefined ? undefined : CONDITION_SUGGESTION_MAX_WIDTH,
     });
   });
 }
@@ -271,11 +283,14 @@ function resizeEditor(forceExpand = false) {
       if (!wasExpanded) {
         expandedHighlightScrollLeft.value = 0;
         expandedHighlightScrollTop.value = 0;
+        expandedHighlightScrollbarWidth.value = 0;
       }
       const nextRect = measureExpandedRect(input);
       expandedRect.value = nextRect;
       expandedHeight.value = measureExpandedHeight(input, nextRect);
       void nextTick(syncExpandedLayout);
+    } else {
+      expandedHighlightScrollbarWidth.value = 0;
     }
     expanded.value = nextExpanded;
     updateSuggestionPosition();
@@ -428,11 +443,11 @@ function scheduleCollapse() {
     editorFocused.value = false;
     editor.dismiss();
     expanded.value = false;
+    expandedHighlightScrollbarWidth.value = 0;
   }, 0);
 }
 
-function onInput(event: Event) {
-  syncSelection(event.currentTarget as HTMLTextAreaElement);
+function onInput() {
   resizeEditor(true);
   updateSuggestionPosition();
   scheduleCaretIntoView();
@@ -488,6 +503,7 @@ async function clearCondition() {
   modelValue.value = "";
   editor.dismiss();
   expanded.value = false;
+  expandedHighlightScrollbarWidth.value = 0;
   if (props.clear) await props.clear();
   else emit("clear");
 }
@@ -533,7 +549,13 @@ function acceptSuggestion(index: number) {
 function onSuggestionPointerMove(index: number, suggestion: DataGridConditionSuggestion, event: MouseEvent) {
   pointerMovedSuggestionIndex.value = index;
   editor.highlightedIndex.value = index;
-  if (suggestion.kind === "history") showHistoryPreview(suggestion.value, event);
+  if (suggestion.kind === "history") {
+    // Measure overflow after the Tab hint has moved to this row.
+    const target = event.currentTarget;
+    void nextTick(() => {
+      if (pointerMovedSuggestionIndex.value === index) showHistoryPreview(suggestion.value, target);
+    });
+  }
 }
 
 function onSuggestionPointerLeave() {
@@ -556,10 +578,10 @@ function onViewportResize() {
   resizeEditor();
 }
 
-function showHistoryPreview(value: string, event: MouseEvent) {
-  const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-  const text = target?.querySelector<HTMLElement>("[data-condition-history-text]");
-  if (!target || !text || text.scrollWidth <= text.clientWidth + 1) return hideHistoryPreview();
+function showHistoryPreview(value: string, target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return hideHistoryPreview();
+  const text = target.querySelector<HTMLElement>("[data-condition-history-text]");
+  if (!text || text.scrollWidth <= text.clientWidth + 1) return hideHistoryPreview();
   const rect = target.getBoundingClientRect();
   const gap = 10;
   const availableRight = window.innerWidth - rect.right - gap - 8;
@@ -583,6 +605,12 @@ function hideHistoryPreview() {
 }
 
 watch(modelValue, (value) => {
+  // Read the native caret after v-model accepts the edit but before resize can
+  // swap textareas. Updating reactive selection during input capture can render
+  // the old value over the keystroke when the suggestions close.
+  const target = activeEditor.value;
+  if (target && target === document.activeElement && target.value === value) syncSelection(target);
+
   if (value !== conditionLastValue) {
     const now = Date.now();
     const continuesTypingRun = conditionUndoGroupOpen && now - conditionUndoGroupAt <= CONDITION_TYPING_UNDO_GROUP_MS;
@@ -639,12 +667,12 @@ defineExpose({ focus, dismiss: editor.dismiss, rememberHistory: editor.rememberH
 </script>
 
 <template>
-  <div ref="controlRef" class="relative flex min-w-0 flex-1 items-stretch">
+  <div ref="controlRef" :data-grid-condition-editor="props.kind" class="relative flex min-w-0 flex-1 items-stretch">
     <div class="flex min-w-0 flex-1 items-center gap-1">
       <span class="data-grid-topbar-condition-label" :class="[props.kind === 'where' ? 'data-grid-topbar-condition-label--where' : 'data-grid-topbar-condition-label--order', { 'data-grid-topbar-condition-label--compact': props.compact }]">
         {{ props.kind === "where" ? "WHERE" : "ORDER BY" }}
       </span>
-      <div class="relative h-6 min-w-0 flex-1 overflow-hidden">
+      <div data-grid-condition-input-viewport class="relative h-6 min-w-0 flex-1 overflow-hidden">
         <div v-if="!composing" aria-hidden="true" class="data-grid-condition-highlight pointer-events-none absolute left-0 top-0" :style="collapsedHighlightStyle">
           <span v-for="(token, tokenIndex) in highlightTokens" :key="tokenIndex" :class="highlightTokenClass(token.type)">{{ token.text }}</span>
         </div>
@@ -741,16 +769,21 @@ defineExpose({ focus, dismiss: editor.dismiss, rememberHistory: editor.rememberH
           :id="`${suggestionListId}-${index}`"
           role="option"
           :aria-selected="index === editor.highlightedIndex.value"
+          :aria-label="suggestion.kind === 'column' ? [suggestion.value, suggestion.comment].filter(Boolean).join(' ') : undefined"
           class="flex cursor-pointer items-center px-3 py-1.5 text-xs"
           :class="index === editor.highlightedIndex.value ? 'bg-accent text-accent-foreground' : pointerMovedSuggestionIndex === index ? 'bg-gray-200 dark:bg-gray-800' : ''"
           @mousedown.prevent="acceptSuggestion(index)"
           @mousemove="onSuggestionPointerMove(index, suggestion, $event)"
           @mouseleave="onSuggestionPointerLeave"
         >
-          <span data-condition-history-text class="data-grid-condition-suggestion-field min-w-0 truncate" :class="suggestion.comment ? 'max-w-[75%] shrink-0' : 'flex-1'" :title="suggestion.value">
-            {{ suggestion.value }}
+          <span class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <CompletionFieldLabel v-if="suggestion.kind === 'column'" :label="suggestion.value" :title="suggestion.value" class="data-grid-condition-suggestion-field max-w-full shrink-0" />
+            <span v-else data-condition-history-text class="data-grid-condition-suggestion-field min-w-0 truncate" :class="suggestion.comment ? 'max-w-[75%] shrink-0' : 'flex-1'" :title="suggestion.value">
+              {{ suggestion.value }}
+            </span>
+            <span v-if="suggestion.comment" class="min-w-0 flex-1 truncate text-right text-muted-foreground" :title="suggestion.comment">{{ suggestion.comment }}</span>
           </span>
-          <span v-if="suggestion.comment" class="ml-3 min-w-0 flex-1 truncate text-right text-muted-foreground" :title="suggestion.comment">{{ suggestion.comment }}</span>
+          <KeyCap v-if="index === acceptTargetIndex" class="ml-2" label="Tab" />
           <button v-if="suggestion.kind === 'history'" type="button" class="ml-2 shrink-0 text-muted-foreground hover:text-foreground" @mousedown.stop.prevent="editor.deleteHistory(suggestion.value)">
             <X class="h-3 w-3" />
           </button>
@@ -910,7 +943,6 @@ defineExpose({ focus, dismiss: editor.dismiss, rememberHistory: editor.rememberH
 
 .data-grid-topbar-condition-input--expanded {
   top: var(--data-grid-condition-input-top);
-  right: 0.5rem;
   bottom: 0.125rem;
   left: 0.5rem;
   height: auto;

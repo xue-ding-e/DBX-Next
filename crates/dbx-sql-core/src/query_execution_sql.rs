@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::{MsSqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::models::connection::DatabaseType;
@@ -46,7 +46,8 @@ pub struct ExplainSqlBuildResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EstimatedPlanFormat {
-    /// A JSON document returned as a single cell (PostgreSQL, MySQL, OceanBase Oracle).
+    /// A JSON value: a native document for PostgreSQL/MySQL/OceanBase Oracle,
+    /// or structured plan rows for SQLite.
     Json,
     /// A `ShowPlanXML` document returned as text (SQL Server `SET SHOWPLAN_XML`).
     Xml,
@@ -83,7 +84,10 @@ enum EstimatedPlanSqlGeneration {
     Postgres,
     Mysql,
     Plain,
+    SqliteQueryPlan,
+    Xugu,
     Oracle,
+    Db2,
     SqlServer,
     Json,
 }
@@ -107,6 +111,12 @@ impl EstimatedPlanStrategy {
     pub const fn format(self) -> EstimatedPlanFormat {
         self.format
     }
+
+    /// SQLite's EXPLAIN QUERY PLAN returns a typed table of plan nodes rather
+    /// than one document cell; preserve those columns as structured JSON rows.
+    pub const fn returns_structured_rows(self) -> bool {
+        matches!(self.sql_generation, EstimatedPlanSqlGeneration::SqliteQueryPlan)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,17 +127,61 @@ pub struct DroppedFilePreviewSqlOptions {
     pub limit: Option<usize>,
 }
 
+/// The SQL editor also accepts MySQL and PostgreSQL DML for estimated plans.
+/// Plugins and agents keep the narrower policy of `build_explain_sql`.
+pub fn build_editor_explain_sql(options: ExplainSqlOptions) -> ExplainSqlBuildResult {
+    let strategy = estimated_plan_strategy(options.database_type);
+    build_explain_sql_with_strategy(options, strategy, true)
+}
+
 pub fn build_explain_sql(options: ExplainSqlOptions) -> ExplainSqlBuildResult {
-    let Some(strategy) = estimated_plan_strategy(options.database_type) else {
+    let strategy = estimated_plan_strategy(options.database_type);
+    build_explain_sql_with_strategy(options, strategy, false)
+}
+
+/// Builds the only validated GaussDB(DWS) Estimated Plan form. This does not
+/// make `DatabaseType::Gaussdb` generally supported: callers must first verify
+/// the explicit DWS connection profile and supported server version.
+pub fn build_gaussdb_dws_explain_sql(options: ExplainSqlOptions) -> ExplainSqlBuildResult {
+    if options.database_type != Some(DatabaseType::Gaussdb) {
+        return explain_err("unsupported");
+    }
+    if options.analyze == Some(true) {
+        return explain_err("unsafe");
+    }
+    build_explain_sql_with_strategy(options, Some(gaussdb_dws_estimated_plan_strategy()), false)
+}
+
+fn build_explain_sql_with_strategy(
+    options: ExplainSqlOptions,
+    strategy: Option<EstimatedPlanStrategy>,
+    editor: bool,
+) -> ExplainSqlBuildResult {
+    let Some(strategy) = strategy else {
         return explain_err("unsupported");
     };
-
     let source = strip_trailing_semicolons(options.sql.trim());
     if source.is_empty() {
         return explain_err("empty");
     }
-    if !is_safe_explain_sql_for_database(&source, options.database_type) {
+    let safety_source =
+        if options.database_type == Some(DatabaseType::Db2) { options.sql.as_str() } else { source.as_str() };
+    let allowed = match options.database_type {
+        Some(db @ (DatabaseType::Mysql | DatabaseType::Postgres)) if editor => {
+            is_safe_editor_explain_sql(&source, db, options.analyze == Some(true))
+        }
+        _ => is_safe_explain_sql_for_database(safety_source, options.database_type),
+    };
+    if !allowed {
         return explain_err("unsafe");
+    }
+    if options.database_type == Some(DatabaseType::Xugu) {
+        // Xugu's documented SELECT forms; do not inherit PG-only TABLE/VALUES
+        // shortcuts or permit DML/Autotrace in the first visual-plan implementation.
+        let leading = strip_sql_comments(&source).trim_start().to_lowercase();
+        if !["select", "with"].iter().any(|keyword| starts_with_explain_keyword_boundary(&leading, keyword)) {
+            return explain_err("unsafe");
+        }
     }
     if options.analyze == Some(true)
         && options.database_type.is_some_and(|database_type| {
@@ -149,7 +203,9 @@ pub fn build_explain_sql(options: ExplainSqlOptions) -> ExplainSqlBuildResult {
         }
         EstimatedPlanSqlGeneration::Postgres => format!("EXPLAIN (FORMAT JSON) {source}"),
         EstimatedPlanSqlGeneration::Plain => format!("EXPLAIN {source}"),
-        EstimatedPlanSqlGeneration::Oracle => format!("EXPLAIN PLAN FOR {source}"),
+        EstimatedPlanSqlGeneration::SqliteQueryPlan => format!("EXPLAIN QUERY PLAN {source}"),
+        EstimatedPlanSqlGeneration::Xugu => format!("EXPLAIN VERBOSE {source}"),
+        EstimatedPlanSqlGeneration::Oracle | EstimatedPlanSqlGeneration::Db2 => format!("EXPLAIN PLAN FOR {source}"),
         // STATISTICS XML returns the same ShowPlanXML document plus per-operator
         // runtime counters, at the price of actually running the statement.
         EstimatedPlanSqlGeneration::SqlServer if options.analyze == Some(true) => {
@@ -192,13 +248,28 @@ pub fn build_dropped_file_preview_sql(options: DroppedFilePreviewSqlOptions) -> 
 pub fn estimated_plan_strategy(database_type: Option<DatabaseType>) -> Option<EstimatedPlanStrategy> {
     use EstimatedPlanAcquisition::{DriverNative, GeneratedSql, SqlServerShowPlanSession};
     use EstimatedPlanFormat::{Json, Text, Xml};
-    use EstimatedPlanSqlGeneration::{Mysql, Oracle, Plain, Postgres, SqlServer};
+    use EstimatedPlanSqlGeneration::{Db2, Mysql, Oracle, Plain, Postgres, SqlServer, SqliteQueryPlan, Xugu};
 
     let strategy = match database_type? {
+        DatabaseType::Db2 => EstimatedPlanStrategy { sql_generation: Db2, acquisition: DriverNative, format: Json },
         DatabaseType::Mysql => EstimatedPlanStrategy { sql_generation: Mysql, acquisition: GeneratedSql, format: Json },
+        DatabaseType::Sqlite => {
+            EstimatedPlanStrategy { sql_generation: SqliteQueryPlan, acquisition: GeneratedSql, format: Json }
+        }
         DatabaseType::Doris => EstimatedPlanStrategy { sql_generation: Plain, acquisition: GeneratedSql, format: Text },
+        DatabaseType::DuckDb => {
+            EstimatedPlanStrategy { sql_generation: Plain, acquisition: GeneratedSql, format: Text }
+        }
+        DatabaseType::Xugu => EstimatedPlanStrategy { sql_generation: Xugu, acquisition: GeneratedSql, format: Text },
         DatabaseType::Postgres => {
             EstimatedPlanStrategy { sql_generation: Postgres, acquisition: GeneratedSql, format: Json }
+        }
+        // openGauss documents EXPLAIN (FORMAT TEXT|XML|JSON|YAML) but JSON output
+        // additionally depends on the session's explain_perf_mode; plain text avoids
+        // assuming that GUC, so the plan is generated as plain `EXPLAIN <statement>`
+        // text (#13055).
+        DatabaseType::OpenGauss => {
+            EstimatedPlanStrategy { sql_generation: Plain, acquisition: GeneratedSql, format: Text }
         }
         DatabaseType::Questdb => {
             EstimatedPlanStrategy { sql_generation: Plain, acquisition: GeneratedSql, format: Text }
@@ -224,6 +295,16 @@ pub fn estimated_plan_strategy(database_type: Option<DatabaseType>) -> Option<Es
     Some(strategy)
 }
 
+/// The version-gated strategy used only for an explicitly identified and
+/// validated Huawei DWS connection. Generic GaussDB remains unsupported.
+pub const fn gaussdb_dws_estimated_plan_strategy() -> EstimatedPlanStrategy {
+    EstimatedPlanStrategy {
+        sql_generation: EstimatedPlanSqlGeneration::Postgres,
+        acquisition: EstimatedPlanAcquisition::GeneratedSql,
+        format: EstimatedPlanFormat::Json,
+    }
+}
+
 /// Payload encoding defined by the estimated-plan strategy for this dialect.
 /// Keep the historical JSON fallback for unsupported/unspecified dialects;
 /// callers must check capability separately before using it.
@@ -240,6 +321,9 @@ pub fn is_safe_explain_sql(sql: &str) -> bool {
 }
 
 pub fn is_safe_explain_sql_for_database(sql: &str, database_type: Option<DatabaseType>) -> bool {
+    if database_type == Some(DatabaseType::Db2) {
+        return is_safe_db2_explain_sql(sql);
+    }
     let source = strip_trailing_semicolons(sql.trim());
     if source.is_empty() || has_extra_statement_after_semicolon(&source) {
         return false;
@@ -247,7 +331,33 @@ pub fn is_safe_explain_sql_for_database(sql: &str, database_type: Option<Databas
     if database_type == Some(DatabaseType::Oracle) && is_safe_oracle_explain_dml_source(&source) {
         return true;
     }
+
     is_safe_explain_source(&source) && !contains_dangerous_sql_keyword(&source)
+}
+
+/// Ignore comments and a single trailing delimiter for validation. Always
+/// generate the plan from the original SQL, including hints and literals.
+fn single_explain_statement_tokens(sql: &str, dialect: &dyn Dialect) -> Option<Vec<Token>> {
+    let mut tokens = Tokenizer::new(dialect, sql).with_unescape(false).tokenize().ok()?;
+    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+    if tokens.last() == Some(&Token::SemiColon) {
+        tokens.pop();
+    }
+    (!tokens.contains(&Token::SemiColon)).then_some(tokens)
+}
+
+fn is_safe_db2_explain_sql(sql: &str) -> bool {
+    let Some(tokens) = single_explain_statement_tokens(sql, &GenericDialect {}) else {
+        return false;
+    };
+    let Some(Token::Word(word)) = tokens.first() else {
+        return false;
+    };
+    if word.quote_style.is_some() || !["SELECT", "WITH", "VALUES"].contains(&word.value.to_ascii_uppercase().as_str()) {
+        return false;
+    }
+    let normalized = tokens.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+    !contains_dangerous_sql_keyword(&normalized)
 }
 
 /// Returns true for databases that support SQL query execution (execute_query / get_sample_data).
@@ -260,6 +370,7 @@ pub fn supports_sql_query(database_type: DatabaseType) -> bool {
             | DatabaseType::Elasticsearch
             | DatabaseType::Easysearch
             | DatabaseType::Solr
+            | DatabaseType::CouchDb
             | DatabaseType::Qdrant
             | DatabaseType::Milvus
             | DatabaseType::Weaviate
@@ -306,6 +417,58 @@ fn starts_with_explain_keyword_boundary(source: &str, keyword: &str) -> bool {
         // leading keyword, but fails closed for non-ASCII continuation chars.
         Some(character) if character.is_ascii() => true,
         Some(_) => false,
+    }
+}
+
+fn is_safe_editor_explain_sql(sql: &str, db: DatabaseType, analyze: bool) -> bool {
+    use crate::sql_risk::{classify_sql_risk_for_database, SqlRisk};
+    use sqlparser::ast::{SetExpr, Statement};
+    use sqlparser::keywords::Keyword;
+    use sqlparser::parser::Parser;
+
+    // MySQL executes `/*! ... */` bodies. The checks below skip them as comments, so such a
+    // statement could hide a write or a second statement: fail closed for reads as well.
+    if db == DatabaseType::Mysql && has_dialect_specific_write_statement(sql, db) {
+        return false;
+    }
+    // Check boundaries before the generic read gate. MySQL "--" comments need
+    // whitespace and PostgreSQL treats "#" as an operator, even inside a CTE.
+    if sql.contains(';') && crate::sql::split_sql_statements_for_database(sql, db).len() != 1 {
+        return false;
+    }
+    if is_safe_explain_sql_for_database(sql, Some(db)) {
+        // PostgreSQL ANALYZE runs the statement, including writes inside WITH.
+        return !analyze
+            || db != DatabaseType::Postgres
+            || matches!(classify_sql_risk_for_database(sql, db), Ok(SqlRisk::ReadOnly));
+    }
+    if analyze {
+        return false;
+    }
+    let dialect: &dyn Dialect = if db == DatabaseType::Mysql { &MySqlDialect {} } else { &PostgreSqlDialect {} };
+    let Some(tokens) = single_explain_statement_tokens(sql, dialect) else {
+        return false;
+    };
+    let Some(Token::Word(first)) = tokens.first() else {
+        return false;
+    };
+    // Let the server parse dialect-specific DML (e.g. MySQL multi-table
+    // UPDATE). Only WITH needs a parse to identify its main statement.
+    match first.keyword {
+        Keyword::UPDATE | Keyword::DELETE | Keyword::INSERT => true,
+        Keyword::REPLACE => db == DatabaseType::Mysql,
+        Keyword::MERGE => db == DatabaseType::Postgres,
+        Keyword::WITH => {
+            let Ok(Statement::Query(query)) = Parser::new(dialect).with_tokens(tokens).parse_statement() else {
+                return false;
+            };
+            match query.body.as_ref() {
+                SetExpr::Update(_) | SetExpr::Delete(_) => true,
+                SetExpr::Insert(_) | SetExpr::Merge(_) => db == DatabaseType::Postgres,
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -415,6 +578,9 @@ pub fn is_write_sql(sql: &str) -> bool {
 /// executable comments and file exports, plus PostgreSQL-family/SQL Server
 /// `SELECT ... INTO` table creation.
 pub fn is_write_sql_for_database(sql: &str, database_type: DatabaseType) -> bool {
+    if database_type == DatabaseType::Neo4j {
+        return !crate::cypher_read_only::is_proven_read_only_cypher(sql);
+    }
     // VictoriaMetrics execution is hard-wired to the read-only query API; MetricsQL
     // does not use SQL verbs and must not be rejected by SQL write classification.
     if database_type == DatabaseType::VictoriaMetrics {
@@ -518,6 +684,9 @@ pub enum SearchEngineQueryRisk {
 }
 
 pub fn classify_search_engine_query_risk(source: &str, database_type: DatabaseType) -> Option<SearchEngineQueryRisk> {
+    if database_type == DatabaseType::CouchDb {
+        return classify_couchdb_query_risk(source);
+    }
     if database_type == DatabaseType::Solr {
         return classify_solr_query_risk(source);
     }
@@ -565,6 +734,43 @@ pub fn classify_search_engine_query_risk(source: &str, database_type: DatabaseTy
         "PUT" if has_document_id("_doc") || has_document_id("_create") => Some(SearchEngineQueryRisk::Write),
         "DELETE" if has_document_id("_doc") => Some(SearchEngineQueryRisk::Write),
         "POST" | "PUT" | "PATCH" | "DELETE" => Some(SearchEngineQueryRisk::Dangerous),
+        _ => None,
+    }
+}
+
+fn classify_couchdb_query_risk(source: &str) -> Option<SearchEngineQueryRisk> {
+    let source = strip_leading_search_engine_comments(source);
+    let request_line = source.lines().next()?.trim();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let raw_path = parts.next()?;
+    let path = raw_path.split('?').next().unwrap_or(raw_path).trim_end_matches('/');
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    match method.as_str() {
+        "GET" | "HEAD" | "OPTIONS" => Some(SearchEngineQueryRisk::ReadOnly),
+        "POST"
+            if segments.last().is_some_and(|s| {
+                s.eq_ignore_ascii_case("_find")
+                    || s.eq_ignore_ascii_case("_explain")
+                    || s.eq_ignore_ascii_case("_all_docs")
+                    || s.eq_ignore_ascii_case("_bulk_get")
+            }) =>
+        {
+            Some(SearchEngineQueryRisk::ReadOnly)
+        }
+        // 视图查询（POST /{db}/_design/{doc}/_view/{name} 带 keys 等参数）只读。
+        "POST"
+            if segments
+                .windows(3)
+                .any(|w| w[0].eq_ignore_ascii_case("_design") && w[2].eq_ignore_ascii_case("_view")) =>
+        {
+            Some(SearchEngineQueryRisk::ReadOnly)
+        }
+        "DELETE" if segments.len() <= 1 => Some(SearchEngineQueryRisk::Dangerous),
+        "DELETE" => Some(SearchEngineQueryRisk::Write),
+        "PUT" if segments.len() <= 1 => Some(SearchEngineQueryRisk::Dangerous),
+        "PUT" | "POST" => Some(SearchEngineQueryRisk::Write),
         _ => None,
     }
 }
@@ -748,6 +954,7 @@ fn is_postgresql_family_database(database_type: DatabaseType) -> bool {
             | DatabaseType::Highgo
             | DatabaseType::Uxdb
             | DatabaseType::Vastbase
+            | DatabaseType::Gbase8c
             | DatabaseType::Kwdb
     )
 }
@@ -761,7 +968,7 @@ pub fn has_dialect_specific_write(sql: &str, database_type: DatabaseType) -> boo
 
 fn has_dialect_specific_write_statement(sql: &str, database_type: DatabaseType) -> bool {
     if is_mysql_compatible_database(database_type) {
-        let (cleaned, has_executable_comment) = strip_sql_comments_and_literals_with_metadata(sql, true);
+        let (cleaned, has_executable_comment) = strip_sql_comments_and_literals_with_metadata(sql, true, true);
         return has_executable_comment
             || contains_keyword_sequence(&cleaned, "INTO", "OUTFILE")
             || contains_keyword_sequence(&cleaned, "INTO", "DUMPFILE");
@@ -806,7 +1013,7 @@ fn is_write_sql_statement(
 ) -> bool {
     // 1. Strip comments and string literals
     let (cleaned, has_mysql_executable_comment) =
-        strip_sql_comments_and_literals_with_metadata(sql, detect_mysql_executable_comments);
+        strip_sql_comments_and_literals_with_metadata(sql, detect_mysql_executable_comments, true);
     // MySQL/MariaDB executable comments may contain arbitrary SQL, including
     // writes that are not represented by the outer statement (for example,
     // INTO OUTFILE inside a SELECT). Treat them as writes rather than
@@ -828,6 +1035,11 @@ fn is_write_sql_statement(
     // 3. Special handling for PRAGMA: only allow safe read-only forms
     if !starts_with_read && starts_with_keyword(&upper, "PRAGMA") {
         return !is_safe_read_pragma(&upper);
+    }
+
+    // Special handling for SET: allow safe variable assignments and session configuration
+    if !starts_with_read && starts_with_keyword(&upper, "SET") {
+        return !is_safe_read_only_set(&upper, &cleaned) || contains_dangerous_sql_keyword(sql);
     }
 
     // SHOW CREATE returns object metadata; CREATE is part of its read-only syntax.
@@ -922,7 +1134,147 @@ fn is_safe_read_pragma(upper_stripped: &str) -> bool {
     false
 }
 
-fn starts_with_keyword(upper: &str, keyword: &str) -> bool {
+/// Check if a SET statement is a safe read-only variable assignment or session setting.
+///
+/// Allows:
+/// - User variables: `SET @var = 1`, `SET @var := 1`, `SET @begin_id = 0, @end_id = 100`
+/// - Session variables: `SET @@session.var = 1`, `SET SESSION var = 1`, `SET var = 1`
+/// - Safe character set/encoding: `SET NAMES 'utf8mb4'`, `SET CHARSET utf8mb4`, `SET CHARACTER SET utf8mb4`
+/// - Safe search path / timezone: `SET search_path TO public`, `SET TIME ZONE 'UTC'`, `SET search_path = public`
+///
+/// Blocks:
+/// - Global / persistent modifications: `SET GLOBAL ...`, `SET @@global...`, `SET PERSIST...`, `SET @@persist...`
+/// - Password modifications: `SET PASSWORD...`
+/// - File exports: `INTO OUTFILE`, `INTO DUMPFILE`
+/// - Executable verbs: `CALL`, `EXEC`, `EXECUTE`
+/// - Dangerous write/DDL keywords: `DELETE`, `UPDATE`, `INSERT`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `MERGE`
+fn is_safe_read_only_set(upper: &str, cleaned: &str) -> bool {
+    if !starts_with_keyword(upper, "SET") {
+        return false;
+    }
+
+    let tokens = tokenize_set_statement(cleaned);
+    if tokens.is_empty() || !tokens[0].eq_ignore_ascii_case("SET") {
+        return false;
+    }
+
+    let mut has_assignment = false;
+    let after_set = &tokens[1..];
+
+    for token in after_set {
+        let norm = token.to_ascii_uppercase();
+
+        // Forbidden global or persistent modifications
+        if norm == "GLOBAL" || norm == "PERSIST" || norm == "PERSIST_ONLY" {
+            return false;
+        }
+        if norm.starts_with("@@GLOBAL") || norm.starts_with("@@PERSIST") {
+            return false;
+        }
+
+        // Forbidden password changes
+        if norm == "PASSWORD" {
+            return false;
+        }
+
+        // Forbidden file exports
+        if norm == "OUTFILE" || norm == "DUMPFILE" {
+            return false;
+        }
+
+        // Forbidden stored procedure / command executions
+        if norm == "CALL" || norm == "EXEC" || norm == "EXECUTE" {
+            return false;
+        }
+
+        // Dangerous DML/DDL keywords
+        if matches!(norm.as_str(), "DROP" | "DELETE" | "TRUNCATE" | "ALTER" | "UPDATE" | "MERGE" | "CREATE") {
+            return false;
+        }
+
+        if norm == "=" || norm == ":=" || norm == "TO" {
+            has_assignment = true;
+        }
+    }
+
+    if has_assignment {
+        return true;
+    }
+
+    // Check non-assignment safe session keywords
+    let first = after_set.first().map(|s| s.to_ascii_uppercase());
+    let second = after_set.get(1).map(|s| s.to_ascii_uppercase());
+
+    if matches!(first.as_deref(), Some("NAMES" | "CHARSET")) {
+        return true;
+    }
+    if first.as_deref() == Some("CHARACTER") && second.as_deref() == Some("SET") {
+        return true;
+    }
+    if first.as_deref() == Some("TIME") && second.as_deref() == Some("ZONE") {
+        return true;
+    }
+
+    false
+}
+
+fn tokenize_set_statement(cleaned: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = cleaned.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+
+        if ch == ':' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(":=".to_string());
+            } else {
+                tokens.push(":".to_string());
+            }
+            continue;
+        }
+
+        if ch == '=' {
+            chars.next();
+            tokens.push("=".to_string());
+            continue;
+        }
+
+        if ch == '(' || ch == ')' || ch == ',' || ch == ';' {
+            chars.next();
+            tokens.push(ch.to_string());
+            continue;
+        }
+
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '@' || ch == '$' || ch == '#' {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '$' || c == '#' || c == '.' {
+                    word.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(word);
+            continue;
+        }
+
+        chars.next();
+    }
+
+    tokens
+}
+
+/// True when `upper` starts with `keyword` followed by a non-alphanumeric byte
+/// (or nothing). `upper` must already be ASCII-uppercased. Shared with the
+/// Oracle manual-transaction proof in [`crate::sql_risk`].
+pub(crate) fn starts_with_keyword(upper: &str, keyword: &str) -> bool {
     upper.starts_with(keyword)
         && (upper.len() == keyword.len() || !upper.as_bytes()[keyword.len()].is_ascii_alphanumeric())
 }
@@ -938,21 +1290,25 @@ fn starts_with_keyword(upper: &str, keyword: &str) -> bool {
 /// is reported as "not an opener" so the caller falls back to the historical
 /// cleanup instead of keeping a transaction open by accident.
 pub fn mysql_statement_opens_explicit_transaction(sql: &str) -> bool {
-    let cleaned = strip_sql_comments(sql);
-    let mut parts = cleaned.split(';');
-    let statement = parts.next().unwrap_or_default().trim();
-    if statement.is_empty() || parts.any(|part| !part.trim().is_empty()) {
+    if !crate::sql::starts_with_executable_sql_keyword_for_database(sql, &["BEGIN", "START"], DatabaseType::Mysql) {
         return false;
     }
-    let upper = statement.to_ascii_uppercase();
-    let mut tokens = upper.split_whitespace();
-    match tokens.next() {
-        Some("BEGIN") => matches!(tokens.next(), None | Some("WORK")),
+    let Ok(tokens) = Tokenizer::new(&MySqlDialect {}, sql).tokenize() else { return false };
+    let mut tokens: Vec<_> = tokens.into_iter().filter(|token| !matches!(token, Token::Whitespace(_))).collect();
+    while tokens.last() == Some(&Token::SemiColon) {
+        tokens.pop();
+    }
+    if tokens.iter().any(|token| matches!(token, Token::SemiColon)) {
+        return false;
+    }
+    let word_is = |index: usize, expected: &str| matches!(tokens.get(index), Some(Token::Word(word)) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected));
+    if word_is(0, "BEGIN") {
+        tokens.len() == 1 || (tokens.len() == 2 && word_is(1, "WORK"))
+    } else {
         // Modifiers (`READ ONLY`, `READ WRITE`, `WITH CONSISTENT SNAPSHOT`) are
         // optional and are verified by the server; a malformed one fails the
         // statement, so no transaction is left open for this execution.
-        Some("START") => tokens.next() == Some("TRANSACTION"),
-        _ => false,
+        word_is(0, "START") && word_is(1, "TRANSACTION")
     }
 }
 
@@ -968,94 +1324,31 @@ pub fn check_read_only(sql: &str, connection_name: &str, database_type: Database
     Ok(())
 }
 
-/// Oracle-only, fail-closed classifier for manual-transaction UX. Returns true
-/// only for an ordinary top-level read that DBX can prove harmless: a single
-/// top-level `SELECT` (not `WITH`) that after Oracle-aware comment/literal
-/// stripping contains no row-locking, transaction-control, DDL/DCL, `CALL`/
-/// `EXEC`, PL/SQL block, `EXECUTE IMMEDIATE`, database-link, sequence
-/// pseudocolumn (`NEXTVAL`/`CURRVAL`), function-invocation, or subquery
-/// syntax. Any lexical ambiguity is **not** proven read-only; the classifier
-/// deliberately whitelists no functions because user/package function side
-/// effects cannot be proven and would create an unbounded compatibility
-/// surface.
+/// Oracle-only, fail-closed classifier for manual-transaction UX: true only for
+/// a top-level read DBX can prove harmless.
+///
+/// This is the public Oracle entry point; the rule set lives in
+/// [`crate::sql_risk::prove_read_only_for_database`] (see
+/// `prove_oracle_like_read_only_statement` there) and combines the Oracle lexical
+/// guard rails — no `WITH`, no row locking, no transaction control, no DDL/DCL,
+/// no `CALL`/`EXEC`, no PL/SQL block, no `EXECUTE IMMEDIATE`, no database link
+/// (`@`), no sequence pseudocolumn (`NEXTVAL`/`CURRVAL`), no `SELECT ... INTO` —
+/// with an `OracleDialect` AST proof that every function call is on the reviewed
+/// built-in whitelist.
+///
+/// Before #11788 the guard rails included "reject any `(`", which rejected every
+/// ordinary query that used a built-in function (`SELECT LENGTH(1) FROM dual`)
+/// and could not tell a call from a datatype argument
+/// (`CAST(a AS VARCHAR2(10))`) or an `IN (1, 2)` list.
 pub fn is_oracle_proven_read_only_statement(sql: &str) -> bool {
-    let cleaned = strip_sql_comments_and_literals(sql);
-    let trimmed = cleaned.trim_start();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let upper = trimmed.to_uppercase();
-    // Single top-level SELECT only (WITH is excluded because data-modifying
-    // CTEs can hide writes in a row-returning path).
-    if !starts_with_keyword(&upper, "SELECT") {
-        return false;
-    }
-
-    let lower = cleaned.to_lowercase();
-
-    // Function invocation or subquery syntax: any '(' after literal stripping.
-    // This deliberately excludes SELECT upper(name), COUNT(*), package
-    // functions, and subqueries DBX cannot prove harmless.
-    if lower.contains('(') {
-        return false;
-    }
-
-    // Database link: '@' cannot appear in an unquoted Oracle identifier, so any
-    // remaining '@' after literal stripping is a remote-object reference.
-    if lower.contains('@') {
-        return false;
-    }
-
-    // Word-boundary forbidden keywords. These are Oracle keywords/reserved
-    // words, so they cannot be legitimate unquoted identifiers inside a simple
-    // read; a quoted occurrence is already stripped to spaces above.
-    const FORBIDDEN_WORDS: &[&str] = &[
-        // row locking
-        "for",
-        "update",
-        "lock",
-        // transaction control
-        "begin",
-        "commit",
-        "rollback",
-        "savepoint",
-        // DDL/DCL
-        "create",
-        "alter",
-        "drop",
-        "truncate",
-        "rename",
-        "grant",
-        "revoke",
-        "comment",
-        "purge",
-        "audit",
-        "noaudit",
-        "analyze",
-        "flashback",
-        "merge",
-        "insert",
-        "delete",
-        // set operators (a UNION is not a single top-level SELECT)
-        "union",
-        "minus",
-        "intersect",
-        // stored procedures / dynamic SQL / PL/SQL blocks
-        "call",
-        "exec",
-        "execute",
-        "declare",
-        // sequence pseudocolumns
-        "nextval",
-        "currval",
-        // SELECT ... INTO is PL/SQL-only in Oracle
-        "into",
-    ];
-
-    !FORBIDDEN_WORDS.iter().any(|word| contains_word(&lower, word))
+    crate::sql_risk::prove_read_only_for_database(sql, DatabaseType::Oracle)
+        == crate::sql_risk::ReadProof::ProvenReadOnly
 }
 
-fn contains_word(source: &str, word: &str) -> bool {
+/// Match a whole word (`word` bounded by non-identifier bytes) in a
+/// pre-lowercased, comment/literal-stripped source. Shared with the Oracle
+/// manual-transaction proof in [`crate::sql_risk`].
+pub(crate) fn contains_word(source: &str, word: &str) -> bool {
     let bytes = source.as_bytes();
     let word_bytes = word.as_bytes();
     if word_bytes.is_empty() || bytes.len() < word_bytes.len() {
@@ -1136,10 +1429,28 @@ pub fn strip_sql_comments(sql: &str) -> String {
 }
 
 pub fn strip_sql_comments_and_literals(sql: &str) -> String {
-    strip_sql_comments_and_literals_with_metadata(sql, false).0
+    strip_sql_comments_and_literals_with_metadata(sql, false, true).0
 }
 
-fn strip_sql_comments_and_literals_with_metadata(sql: &str, detect_mysql_executable_comments: bool) -> (String, bool) {
+/// [`strip_sql_comments_and_literals`] with `#` handled as a **code character**
+/// instead of a line-comment start.
+///
+/// `#` only starts a comment in the MySQL family; Oracle (and OceanBase-Oracle)
+/// allow `#` inside unquoted identifiers, so stripping from `#` to end of line
+/// hides real code from the safety scanners. `sql::SqlDialectProfile::
+/// supports_hash_line_comments` models the same distinction for statement
+/// splitting. Only the Oracle manual-transaction proof opts in here; every other
+/// caller keeps the MySQL-conservative default, so no other dialect's
+/// classification changes.
+pub(crate) fn strip_sql_comments_and_literals_keeping_hash(sql: &str) -> String {
+    strip_sql_comments_and_literals_with_metadata(sql, false, false).0
+}
+
+fn strip_sql_comments_and_literals_with_metadata(
+    sql: &str,
+    detect_mysql_executable_comments: bool,
+    hash_line_comments: bool,
+) -> (String, bool) {
     let mut output = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut in_line_comment = false;
@@ -1147,7 +1458,12 @@ fn strip_sql_comments_and_literals_with_metadata(sql: &str, detect_mysql_executa
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let mut in_backtick_quote = false;
+    // The closing `$$` / `$tag$` of the dollar-quoted literal being skipped.
+    let mut in_dollar_quote: Option<String> = None;
     let mut has_mysql_executable_comment = false;
+    // Last character emitted from code position, used to keep a `$` that is
+    // still part of an identifier (`foo$tag$bar`) from opening a literal.
+    let mut previous_code_char: Option<char> = None;
 
     while let Some(ch) = chars.next() {
         if in_line_comment {
@@ -1203,12 +1519,39 @@ fn strip_sql_comments_and_literals_with_metadata(sql: &str, detect_mysql_executa
             continue;
         }
 
+        if let Some(delimiter) = &in_dollar_quote {
+            if ch == '$' {
+                let mut probe = chars.clone();
+                let mut matched = true;
+                for expected in delimiter.chars().skip(1) {
+                    match probe.next() {
+                        Some(actual) if actual == expected => {}
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    for _ in delimiter.chars().skip(1) {
+                        chars.next();
+                    }
+                    in_dollar_quote = None;
+                }
+            }
+            output.push(' ');
+            continue;
+        }
+
         if ch == '-' && chars.peek() == Some(&'-') {
             chars.next();
             in_line_comment = true;
             continue;
         }
-        if ch == '#' {
+        // `#` starts a line comment only in the MySQL family; elsewhere it is a
+        // code character (Oracle allows it inside identifiers), so callers that
+        // pass `hash_line_comments = false` must keep the text visible.
+        if hash_line_comments && ch == '#' {
             in_line_comment = true;
             continue;
         }
@@ -1220,23 +1563,48 @@ fn strip_sql_comments_and_literals_with_metadata(sql: &str, detect_mysql_executa
             in_block_comment = true;
             continue;
         }
+        if matches!(ch, 'q' | 'Q' | 'n' | 'N') && !previous_code_char.is_some_and(is_oracle_identifier_char) {
+            if let Some(length) = oracle_alternative_quote_len(ch, &chars) {
+                for _ in 0..length {
+                    chars.next();
+                }
+                output.push_str(&" ".repeat(length));
+                previous_code_char = Some(' ');
+                continue;
+            }
+        }
         if ch == '\'' {
             in_single_quote = true;
             output.push(' ');
+            previous_code_char = Some(' ');
             continue;
         }
         if ch == '"' {
             in_double_quote = true;
             output.push(' ');
+            previous_code_char = Some(' ');
             continue;
         }
         if ch == '`' {
             in_backtick_quote = true;
             output.push(' ');
+            previous_code_char = Some(' ');
             continue;
+        }
+        if ch == '$' && !previous_code_char.is_some_and(is_identifier_char) {
+            if let Some(delimiter) = dollar_quote_delimiter(&chars) {
+                for _ in delimiter.chars().skip(1) {
+                    chars.next();
+                }
+                in_dollar_quote = Some(delimiter);
+                output.push(' ');
+                previous_code_char = Some(' ');
+                continue;
+            }
         }
 
         output.push(ch);
+        previous_code_char = Some(ch);
     }
 
     (output, has_mysql_executable_comment)
@@ -1251,6 +1619,109 @@ fn is_mysql_executable_comment_start(chars: &std::iter::Peekable<std::str::Chars
         Some('M') => marker.next() == Some('!'),
         _ => false,
     }
+}
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_' || character == '$'
+}
+
+/// Oracle identifiers may also contain `#` (and `$` above), so an introducer
+/// directly after one of those characters does not start its own token.
+fn is_oracle_identifier_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$' || character == '#'
+}
+
+/// Length of an Oracle alternative-quoted literal — `q'#...#'`, `q'[...]'`,
+/// `nq'{...}'` — where the delimiter may contain the quote character
+/// unchanged. The literal ends at the first `closer + '`; Oracle has no escape
+/// or nesting inside these literals. `ch` is the already-read `q`/`Q`/`n`/`N`
+/// introducer and the returned length includes it. An unterminated literal
+/// returns `None` so the text stays visible to the keyword scan and malformed
+/// input still fails closed, matching the dollar-quote policy here. Mirrors
+/// `readOracleAlternativeQuoteEnd` in `apps/desktop/src/lib/sql/sqlRisk.ts`.
+fn oracle_alternative_quote_len(ch: char, chars: &std::iter::Peekable<std::str::Chars<'_>>) -> Option<usize> {
+    let mut probe = chars.clone();
+    let mut length = 1usize;
+    if matches!(ch, 'n' | 'N') {
+        match probe.next() {
+            Some('q' | 'Q') => length += 1,
+            _ => return None,
+        }
+    }
+    match probe.next() {
+        Some('\'') => length += 1,
+        _ => return None,
+    }
+    let opener = probe.next()?;
+    length += 1;
+    // A whitespace opener means `q '...'` — an identifier then an ordinary
+    // string, not an alternative-quoted literal.
+    if opener.is_whitespace() {
+        return None;
+    }
+    let closer = match opener {
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        other => other,
+    };
+    loop {
+        let scan = probe.next()?;
+        length += 1;
+        if scan == closer && probe.peek() == Some(&'\'') {
+            probe.next();
+            return Some(length + 1);
+        }
+    }
+}
+
+/// Read a PostgreSQL dollar-quote delimiter — `$$` or `$tag$` — from the
+/// characters that follow an opening `$`, and return it only when the literal is
+/// actually closed later in the statement.
+///
+/// The tag rules mirror PostgreSQL's own lexer (empty, or an identifier that
+/// does not start with a digit) and sqlparser's dollar-quote tokenizer, so the
+/// keyword scan agrees with the AST classifier in `sql_risk` instead of reading
+/// the body of a literal as SQL. Requiring a matching closing delimiter keeps an
+/// unterminated `$$` — which the database rejects anyway — visible to the
+/// keyword scan, so malformed input still fails closed.
+fn dollar_quote_delimiter(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut probe = chars.clone();
+    let delimiter = if probe.peek() == Some(&'$') {
+        "$$".to_string()
+    } else {
+        let mut tag = String::new();
+        while probe.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+            tag.push(*probe.peek()?);
+            probe.next();
+        }
+        if tag.is_empty() || tag.starts_with(|ch: char| ch.is_ascii_digit()) || probe.peek() != Some(&'$') {
+            return None;
+        }
+        format!("${tag}$")
+    };
+    for _ in delimiter.chars().skip(1) {
+        probe.next();
+    }
+    dollar_quote_is_closed(&mut probe, &delimiter).then_some(delimiter)
+}
+
+/// True when `delimiter` occurs again in `chars`, which is positioned just after
+/// an opening delimiter.
+fn dollar_quote_is_closed(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, delimiter: &str) -> bool {
+    let delimiter: Vec<char> = delimiter.chars().collect();
+    let mut window: Vec<char> = Vec::with_capacity(delimiter.len());
+    for character in chars.by_ref() {
+        window.push(character);
+        if window.len() > delimiter.len() {
+            window.remove(0);
+        }
+        if window == delimiter {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_mysql_executable_comment_body<I>(chars: &mut std::iter::Peekable<I>) -> Option<String>
@@ -1292,19 +1763,24 @@ mod tests {
 
     #[test]
     fn oracle_proven_read_only_accepts_simple_top_level_selects() {
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM table"));
-        assert!(is_oracle_proven_read_only_statement("select id, name from users"));
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users WHERE id = 1"));
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users ORDER BY id"));
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users FETCH FIRST 10 ROWS ONLY"));
-        assert!(is_oracle_proven_read_only_statement("SELECT 1"));
-        assert!(is_oracle_proven_read_only_statement("SELECT ROWNUM FROM dual"));
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users"));
-        // Comment/literal stripping hides keywords that are not part of the SQL.
-        assert!(is_oracle_proven_read_only_statement("-- comment\nSELECT * FROM users"));
-        assert!(is_oracle_proven_read_only_statement("SELECT 'update' FROM dual"));
-        assert!(is_oracle_proven_read_only_statement("SELECT \"select\" FROM t"));
-        assert!(is_oracle_proven_read_only_statement("SELECT * FROM user_update"));
+        for sql in [
+            "SELECT * FROM users",
+            "select id, name from users",
+            "SELECT * FROM users WHERE id = 1",
+            "SELECT * FROM users ORDER BY id",
+            "SELECT * FROM users FETCH FIRST 10 ROWS ONLY",
+            "SELECT * FROM users ORDER BY id OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY",
+            "SELECT 1",
+            "SELECT ROWNUM FROM dual",
+            "SELECT * FROM users;",
+            // Comment/literal stripping hides keywords that are not part of the SQL.
+            "-- comment\nSELECT * FROM users",
+            "SELECT 'update' FROM dual",
+            "SELECT \"select\" FROM t",
+            "SELECT * FROM user_update",
+        ] {
+            assert!(is_oracle_proven_read_only_statement(sql), "expected proven: {sql}");
+        }
     }
 
     #[test]
@@ -1353,28 +1829,281 @@ mod tests {
         }
     }
 
+    /// #11788: the old blanket "reject any `(`" rule rejected every ordinary
+    /// read that used a built-in function. Whitelisted calls, non-call
+    /// parentheses (`IN` lists, grouping, datatype arguments) and subqueries are
+    /// proven now; the AST walk is what tells a call from a datatype argument.
     #[test]
-    fn oracle_proven_read_only_rejects_functions_and_subqueries() {
+    fn oracle_proven_read_only_accepts_whitelisted_functions_and_parenthesised_reads() {
         for sql in [
-            "SELECT upper(name) FROM users",
-            "SELECT count(*) FROM users",
-            "SELECT pkg.fn() FROM dual",
-            "SELECT * FROM users WHERE id IN (SELECT id FROM orders)",
-            "SELECT * FROM (SELECT * FROM users)",
+            "SELECT LENGTH(1) FROM dual",
+            "SELECT COUNT(*) FROM users",
+            "SELECT UPPER(name) FROM users",
             "SELECT NVL(name, 'x') FROM users",
+            "SELECT TO_CHAR(SYSDATE, 'YYYY-MM-DD') FROM dual",
+            "SELECT SUBSTR(name, 1, 3) || DECODE(a, 1, 'x', 'y') FROM users",
+            "SELECT MIN(a), MAX(a), AVG(a), SUM(a) FROM t",
+            "SELECT COUNT(*) FROM t GROUP BY a HAVING COUNT(*) > 1",
+            "SELECT * FROM t WHERE id IN (1, 2, 3)",
+            "SELECT (a + b) * c FROM t",
+            "SELECT * FROM t WHERE (a = 1 OR b = 2)",
+            "SELECT CAST(a AS VARCHAR2(10)) FROM t",
+            "SELECT CAST(a AS NUMBER(10,2)) FROM t",
+            "SELECT * FROM (SELECT * FROM users)",
+            "SELECT * FROM users WHERE id IN (SELECT id FROM orders)",
+            // Read-only keyword forms sqlparser models as function calls must
+            // stay proven, or the fix would regress them.
+            "SELECT CURRENT_DATE FROM dual",
+            "SELECT CURRENT_TIME FROM dual",
+            "SELECT CURRENT_TIMESTAMP FROM dual",
+            "SELECT SYSTIMESTAMP, USER, LEVEL FROM dual",
+            "SELECT LEVEL, a FROM t START WITH id = 1 CONNECT BY PRIOR id = pid",
+            "SELECT /*+ FULL(t) */ COUNT(*) FROM t WHERE a = :1",
+        ] {
+            assert!(is_oracle_proven_read_only_statement(sql), "expected proven: {sql}");
+        }
+    }
+
+    #[test]
+    fn oracle_proven_read_only_rejects_unknown_functions_and_qualified_calls() {
+        for sql in [
+            // Not on the reviewed built-in whitelist.
+            "SELECT my_udf(a) FROM t",
+            "SELECT my_pkg.fn(a) FROM t",
+            "SELECT DBMS_LOCK.SLEEP(1) FROM dual",
+            "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM dual",
+            "SELECT SYS_GUID() FROM dual",
+            "SELECT XMLAGG(x) FROM t",
+            "SELECT LISTAGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            // Window and table functions stay Unproven by the visitor.
+            "SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t",
+            "SELECT * FROM TABLE(my_func())",
         ] {
             assert!(!is_oracle_proven_read_only_statement(sql), "expected rejected: {sql}");
         }
     }
 
     #[test]
-    fn oracle_proven_read_only_rejects_empty_and_ambiguous_input() {
-        assert!(!is_oracle_proven_read_only_statement(""));
-        assert!(!is_oracle_proven_read_only_statement("   "));
-        assert!(!is_oracle_proven_read_only_statement("-- only a comment"));
-        assert!(!is_oracle_proven_read_only_statement("SELECT * FROM t WHERE a IN (1, 2)"));
-        assert!(!is_oracle_proven_read_only_statement("SELECT * FROM t WHERE b = 'x' AND c IN (3)"));
-        assert!(!is_oracle_proven_read_only_statement("SELECT 1 UNION SELECT 2"));
+    fn oracle_proven_read_only_rejects_empty_and_multi_statement_input() {
+        for sql in [
+            "",
+            "   ",
+            "-- only a comment",
+            "SELECT 1 UNION SELECT 2",
+            "SELECT 1; SELECT 2",
+            "SELECT a FROM t; SELECT b FROM u",
+            // Parse failure is judged by the lexical guard rails alone. Call-shaped
+            // syntax stays Unproven because no AST can vouch for the call.
+            "SELECT * FROM t AS OF TIMESTAMP TO_TIMESTAMP('2020-01-01', 'YYYY-MM-DD')",
+        ] {
+            assert!(!is_oracle_proven_read_only_statement(sql), "expected rejected: {sql}");
+        }
+    }
+
+    /// Oracle-only syntax sqlparser cannot parse keeps the verdict it had before
+    /// #11788 (no `(`, no `@`, no forbidden word) instead of losing the bit: the
+    /// pre-change classifier never parsed the statement either.
+    #[test]
+    fn oracle_proven_read_only_keeps_pre_change_verdict_for_unparseable_oracle_syntax() {
+        for sql in [
+            "SELECT * FROM t AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR",
+            "SELECT * FROM t AS OF SCN 12345",
+            "SELECT * FROM t VERSIONS BETWEEN TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR AND SYSTIMESTAMP",
+        ] {
+            assert!(is_oracle_proven_read_only_statement(sql), "expected proven: {sql}");
+        }
+    }
+
+    #[test]
+    fn db2_explain_uses_native_json_plan_acquisition() {
+        let db_type = Some(DatabaseType::Db2);
+        assert!(supports_explain_plan(db_type));
+        let strategy = estimated_plan_strategy(db_type).unwrap();
+        assert_eq!(strategy.acquisition(), EstimatedPlanAcquisition::DriverNative);
+        assert_eq!(strategy.format(), EstimatedPlanFormat::Json);
+        for sql in [
+            "SELECT * FROM \"APP\".\"ORDERS\"",
+            "WITH q AS (SELECT 1 FROM SYSIBM.SYSDUMMY1) SELECT * FROM q",
+            "VALUES 1",
+            "/* plan */ select * FROM APP.ORDERS",
+            "-- plan\nwith q AS (SELECT 1 FROM SYSIBM.SYSDUMMY1) SELECT * FROM q",
+            "/* plan */ values (1)",
+        ] {
+            let result = build_explain_sql(ExplainSqlOptions {
+                database_type: db_type,
+                format: None,
+                analyze: Some(true),
+                sql: format!("{sql};"),
+            });
+            assert!(result.ok, "{result:?}");
+            assert_eq!(result.sql, Some(format!("EXPLAIN PLAN FOR {sql}")));
+        }
+    }
+
+    #[test]
+    fn db2_explain_handles_nested_comments_without_hiding_writes() {
+        for sql in [
+            "/* outer /* inner */ trailing */ SELECT 1 FROM SYSIBM.SYSDUMMY1",
+            "/* outer /* inner */ DELETE */ VALUES ('a;''b')",
+            "WITH q AS (/* outer /* inner */ UPDATE */ SELECT 1 FROM SYSIBM.SYSDUMMY1) SELECT * FROM q",
+        ] {
+            assert!(is_safe_explain_sql_for_database(sql, Some(DatabaseType::Db2)), "{sql}");
+            assert!(
+                build_explain_sql(ExplainSqlOptions {
+                    database_type: Some(DatabaseType::Db2),
+                    format: None,
+                    analyze: None,
+                    sql: sql.into()
+                })
+                .ok,
+                "{sql}"
+            );
+        }
+        for sql in [
+            "/* outer /* inner */ trailing */ DELETE FROM APP.ORDERS",
+            "/* outer /* inner */ trailing */ SELECT 1; DELETE FROM APP.ORDERS",
+            "/* outer /* inner */ trailing */ TABLE APP.ORDERS",
+            "WITH q AS (DELETE FROM APP.ORDERS) SELECT * FROM q",
+            "SELECT 1 /* outer /* inner */",
+            "SELECT 1;;",
+        ] {
+            assert!(!is_safe_explain_sql_for_database(sql, Some(DatabaseType::Db2)), "{sql}");
+            assert!(
+                !build_explain_sql(ExplainSqlOptions {
+                    database_type: Some(DatabaseType::Db2),
+                    format: None,
+                    analyze: None,
+                    sql: sql.into()
+                })
+                .ok,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn db2_explain_rejects_table_shortcuts_in_all_preflight_paths() {
+        for sql in ["TABLE APP.ORDERS", "table \"APP\".\"ORDERS\";", "/* plan */ TABLE APP.ORDERS"] {
+            assert!(!is_safe_explain_sql_for_database(sql, Some(DatabaseType::Db2)), "{sql}");
+            let result = build_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Db2),
+                format: None,
+                analyze: None,
+                sql: sql.into(),
+            });
+            assert!(!result.ok, "{sql}: {result:?}");
+            assert_eq!(result.reason.as_deref(), Some("unsafe"));
+            assert!(is_safe_explain_sql(sql), "generic TABLE support must remain: {sql}");
+            assert!(
+                build_explain_sql(ExplainSqlOptions {
+                    database_type: Some(DatabaseType::Postgres),
+                    format: None,
+                    analyze: None,
+                    sql: sql.into(),
+                })
+                .ok,
+                "PostgreSQL TABLE support must remain: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn db2_explain_rejects_empty_write_and_multiple_statement_sources() {
+        for (sql, reason) in [
+            ("", "empty"),
+            ("DELETE FROM t", "unsafe"),
+            ("UPDATE t SET n=1", "unsafe"),
+            ("SELECT 1; DROP TABLE t", "unsafe"),
+            ("SELECT 1; SELECT 2", "unsafe"),
+        ] {
+            let result = build_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Db2),
+                format: None,
+                analyze: None,
+                sql: sql.into(),
+            });
+            assert!(!result.ok);
+            assert_eq!(result.reason.as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn builds_xugu_verbose_text_explain_without_executing_the_query() {
+        for sql in [
+            "SELECT * FROM \"APP_TEST\".\"ORDERS\" WHERE id = 1",
+            "WITH q AS (SELECT 1 FROM DUAL) SELECT * FROM q",
+            "/* plan */ SELECT 1 FROM DUAL",
+            "SELECT 'DELETE; DROP TABLE x' FROM DUAL",
+        ] {
+            for analyze in [None, Some(false), Some(true)] {
+                let result = build_explain_sql(ExplainSqlOptions {
+                    database_type: Some(DatabaseType::Xugu),
+                    format: Some(ExplainFormat::Json),
+                    analyze,
+                    sql: format!(" {sql}; "),
+                });
+                assert_eq!(result.sql.as_deref(), Some(format!("EXPLAIN VERBOSE {sql}").as_str()));
+                assert!(result.ok);
+            }
+        }
+        assert_eq!(estimated_plan_format(Some(DatabaseType::Xugu)), EstimatedPlanFormat::Text);
+        assert_eq!(
+            estimated_plan_strategy(Some(DatabaseType::Xugu)).unwrap().acquisition(),
+            EstimatedPlanAcquisition::GeneratedSql
+        );
+    }
+
+    #[test]
+    fn xugu_explain_rejects_writes_multiple_statements_and_unsupported_forms() {
+        for sql in [
+            "DELETE FROM t",
+            "UPDATE t SET a = 1",
+            "INSERT INTO t VALUES (1)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.a = 1",
+            "SELECT 1; DROP TABLE t",
+            "WITH q AS (DELETE FROM t RETURNING *) SELECT * FROM q",
+            "WITH FUNCTION f RETURN INT IS BEGIN RETURN 1; END; SELECT f() FROM DUAL",
+            "EXPLAIN SELECT 1",
+            "TABLE t",
+            "VALUES (1)",
+            "SELECTED",
+            "",
+        ] {
+            let result = build_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Xugu),
+                format: None,
+                analyze: None,
+                sql: sql.to_string(),
+            });
+            assert!(!result.ok, "unsafe Xugu explain source: {sql}");
+            assert!(result.sql.is_none());
+        }
+    }
+
+    #[test]
+    fn builds_sqlite_eqp_and_rejects_unsafe_sql() {
+        let result = build_explain_sql(ExplainSqlOptions {
+            database_type: Some(DatabaseType::Sqlite),
+            format: None,
+            analyze: Some(true),
+            sql: "SELECT id FROM example".to_string(),
+        });
+        assert!(result.ok);
+        assert_eq!(result.sql.as_deref(), Some("EXPLAIN QUERY PLAN SELECT id FROM example"));
+        let strategy = estimated_plan_strategy(Some(DatabaseType::Sqlite)).unwrap();
+        assert_eq!(strategy.format(), EstimatedPlanFormat::Json);
+        assert_eq!(strategy.acquisition(), EstimatedPlanAcquisition::GeneratedSql);
+        assert!(strategy.returns_structured_rows());
+
+        for sql in ["DELETE FROM example", "SELECT 1; DROP TABLE example"] {
+            let rejected = build_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Sqlite),
+                format: None,
+                analyze: None,
+                sql: sql.to_string(),
+            });
+            assert!(!rejected.ok, "{sql} must fail closed");
+        }
     }
 
     #[test]
@@ -1528,6 +2257,7 @@ mod tests {
             (DatabaseType::MongoDb, "EXPLAIN (FORMAT JSON) SELECT 1"),
             (DatabaseType::Mysql, "EXPLAIN FORMAT=JSON SELECT 1"),
             (DatabaseType::Doris, "EXPLAIN SELECT 1"),
+            (DatabaseType::DuckDb, "EXPLAIN SELECT 1"),
             (DatabaseType::Questdb, "EXPLAIN SELECT 1"),
             (DatabaseType::Dameng, "EXPLAIN SELECT 1"),
             (DatabaseType::Oracle, "EXPLAIN PLAN FOR SELECT 1"),
@@ -1701,17 +2431,72 @@ mod tests {
     }
 
     #[test]
+    fn gaussdb_dws_strategy_is_explicit_and_keeps_the_generic_dialect_closed() {
+        use EstimatedPlanAcquisition::GeneratedSql;
+        use EstimatedPlanFormat::Json;
+
+        let strategy = gaussdb_dws_estimated_plan_strategy();
+        assert_eq!(strategy.acquisition(), GeneratedSql);
+        assert_eq!(strategy.format(), Json);
+        assert!(estimated_plan_strategy(Some(DatabaseType::Gaussdb)).is_none());
+        assert!(!supports_explain_plan(Some(DatabaseType::Gaussdb)));
+
+        let result = build_gaussdb_dws_explain_sql(ExplainSqlOptions {
+            database_type: Some(DatabaseType::Gaussdb),
+            format: None,
+            analyze: None,
+            sql: "SELECT 1".to_string(),
+        });
+        assert_eq!(result.sql.as_deref(), Some("EXPLAIN (FORMAT JSON) SELECT 1"));
+        assert!(result.ok);
+
+        for options in [
+            ExplainSqlOptions {
+                database_type: Some(DatabaseType::Gaussdb),
+                format: None,
+                analyze: Some(true),
+                sql: "SELECT 1".to_string(),
+            },
+            ExplainSqlOptions {
+                database_type: Some(DatabaseType::Gaussdb),
+                format: None,
+                analyze: None,
+                sql: "DELETE FROM users".to_string(),
+            },
+        ] {
+            assert!(!build_gaussdb_dws_explain_sql(options).ok);
+        }
+
+        assert_eq!(
+            build_gaussdb_dws_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Postgres),
+                format: None,
+                analyze: None,
+                sql: "SELECT 1".to_string(),
+            })
+            .reason
+            .as_deref(),
+            Some("unsupported")
+        );
+    }
+
+    #[test]
     fn estimated_plan_strategy_matches_capability_sql_format_and_acquisition() {
         use EstimatedPlanAcquisition::{DriverNative, GeneratedSql, SqlServerShowPlanSession};
         use EstimatedPlanFormat::{Json, Text, Xml};
 
         let cases = [
             (DatabaseType::Mysql, "EXPLAIN FORMAT=JSON SELECT 1", Json, GeneratedSql),
+            (DatabaseType::Sqlite, "EXPLAIN QUERY PLAN SELECT 1", Json, GeneratedSql),
             (DatabaseType::Doris, "EXPLAIN SELECT 1", Text, GeneratedSql),
+            (DatabaseType::DuckDb, "EXPLAIN SELECT 1", Text, GeneratedSql),
+            (DatabaseType::Xugu, "EXPLAIN VERBOSE SELECT 1", Text, GeneratedSql),
             (DatabaseType::Postgres, "EXPLAIN (FORMAT JSON) SELECT 1", Json, GeneratedSql),
+            (DatabaseType::OpenGauss, "EXPLAIN SELECT 1", Text, GeneratedSql),
             (DatabaseType::Questdb, "EXPLAIN SELECT 1", Text, GeneratedSql),
             (DatabaseType::Dameng, "EXPLAIN SELECT 1", Text, DriverNative),
             (DatabaseType::Oracle, "EXPLAIN PLAN FOR SELECT 1", Text, DriverNative),
+            (DatabaseType::Db2, "EXPLAIN PLAN FOR SELECT 1", Json, DriverNative),
             (DatabaseType::OceanbaseOracle, "EXPLAIN FORMAT=JSON SELECT 1", Json, GeneratedSql),
             (
                 DatabaseType::SqlServer,
@@ -1745,6 +2530,7 @@ mod tests {
             Some(DatabaseType::MongoDb),
             Some(DatabaseType::Gaussdb),
             Some(DatabaseType::StarRocks),
+            Some(DatabaseType::CloudflareD1),
         ] {
             assert!(estimated_plan_strategy(database_type).is_none(), "{database_type:?}");
             assert!(!supports_explain_plan(database_type), "{database_type:?}");
@@ -1817,6 +2603,150 @@ mod tests {
         assert!(!is_safe_dameng_autotrace_sql("UPDATE t SET name = 'x'"));
         assert!(!is_safe_dameng_autotrace_sql("SELECT * FROM t; /* hidden */ DROP TABLE t"));
         assert!(!is_safe_dameng_autotrace_sql(""));
+    }
+
+    #[test]
+    fn editor_estimates_mysql_dml_in_both_plan_formats() {
+        for sql in [
+            "/* batch */ UPDATE users u JOIN ids i ON i.id = u.id SET u.active = 0",
+            "DELETE u FROM users u JOIN ids i ON i.id = u.id",
+            "INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE active = 1",
+            "REPLACE INTO users SELECT * FROM backup",
+            "WITH ids AS (SELECT 1 AS id) DELETE u FROM users u JOIN ids ON u.id = ids.id",
+            "UPDATE users SET active = 0 ORDER BY id LIMIT 1",
+            "INSERT INTO users SET id = 1, active = 0",
+            "UPDATE users u, ids i SET u.active = 0 WHERE u.id = i.id",
+        ] {
+            for (format, prefix) in
+                [(ExplainFormat::Json, "EXPLAIN FORMAT=JSON"), (ExplainFormat::Standard, "EXPLAIN FORMAT=TRADITIONAL")]
+            {
+                let result = build_editor_explain_sql(ExplainSqlOptions {
+                    database_type: Some(DatabaseType::Mysql),
+                    format: Some(format),
+                    analyze: None,
+                    sql: format!("{sql};"),
+                });
+                assert_eq!(result.sql, Some(format!("{prefix} {sql}")));
+            }
+        }
+    }
+
+    #[test]
+    fn editor_estimates_postgres_dml_without_running_it() {
+        for sql in [
+            "update users set name = 'a;b' where id = 1 returning id",
+            "DELETE FROM users USING ids WHERE ids.id = users.id",
+            "INSERT INTO users (id) SELECT id FROM ids ON CONFLICT (id) DO NOTHING",
+            "MERGE INTO users u USING ids i ON u.id = i.id WHEN MATCHED THEN UPDATE SET active = true",
+            "WITH ids AS (SELECT 1 AS id) UPDATE users SET active = true FROM ids WHERE users.id = ids.id",
+            "WITH ids AS (SELECT 1 # 2 AS id) DELETE FROM users USING ids WHERE users.id = ids.id",
+        ] {
+            let options = ExplainSqlOptions {
+                database_type: Some(DatabaseType::Postgres),
+                format: None,
+                analyze: Some(false),
+                sql: sql.to_string(),
+            };
+            assert_eq!(build_editor_explain_sql(options.clone()).sql, Some(format!("EXPLAIN (FORMAT JSON) {sql}")));
+            let actual = build_editor_explain_sql(ExplainSqlOptions { analyze: Some(true), ..options });
+            assert_eq!(actual.reason.as_deref(), Some("unsafe"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editor_preserves_query_plans_and_postgres_analyze() {
+        for (db, analyze, sql, prefix) in [
+            (DatabaseType::Mysql, false, "SELECT REPLACE(name, 'a', 'b') FROM users", "EXPLAIN FORMAT=JSON"),
+            (
+                DatabaseType::Postgres,
+                true,
+                "WITH ids AS (SELECT 1 # 2 AS id) SELECT * FROM ids",
+                "EXPLAIN (ANALYZE, FORMAT JSON)",
+            ),
+        ] {
+            let result = build_editor_explain_sql(ExplainSqlOptions {
+                database_type: Some(db),
+                format: None,
+                analyze: Some(analyze),
+                sql: sql.into(),
+            });
+            assert_eq!(result.sql, Some(format!("{prefix} {sql}")));
+        }
+    }
+
+    #[test]
+    fn editor_keeps_mysql_executable_comments_out_of_estimated_plans() {
+        for sql in [
+            "SELECT /*!40001 SQL_NO_CACHE */ * FROM users",
+            "SELECT 1 /*!50000 ; DELETE FROM users */",
+            "INSERT /*!40000 IGNORE */ INTO users (id) VALUES (1)",
+        ] {
+            let result = build_editor_explain_sql(ExplainSqlOptions {
+                database_type: Some(DatabaseType::Mysql),
+                format: None,
+                analyze: None,
+                sql: sql.to_string(),
+            });
+            assert_eq!(result.reason.as_deref(), Some("unsafe"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editor_postgres_analyze_rejects_reads_with_side_effects() {
+        for sql in ["SELECT nextval('order_seq')", "SELECT pg_advisory_lock(42)"] {
+            let options = ExplainSqlOptions {
+                database_type: Some(DatabaseType::Postgres),
+                format: None,
+                analyze: Some(false),
+                sql: sql.to_string(),
+            };
+            assert_eq!(build_editor_explain_sql(options.clone()).sql, Some(format!("EXPLAIN (FORMAT JSON) {sql}")));
+            let actual = build_editor_explain_sql(ExplainSqlOptions { analyze: Some(true), ..options });
+            assert_eq!(actual.reason.as_deref(), Some("unsafe"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editor_keeps_dml_limited_to_one_estimated_statement_in_its_dialect() {
+        for db in [DatabaseType::Mysql, DatabaseType::Postgres] {
+            let options = ExplainSqlOptions {
+                database_type: Some(db),
+                format: None,
+                analyze: None,
+                sql: "DELETE FROM users".to_string(),
+            };
+            assert!(!build_explain_sql(options.clone()).ok, "plugin and agent gate: {db:?}");
+            assert!(!build_editor_explain_sql(ExplainSqlOptions { analyze: Some(true), ..options.clone() }).ok);
+            for sql in [
+                "DELETE FROM users; /* next */ DROP TABLE users",
+                "; DELETE FROM users",
+                "DELETE2 FROM users",
+                "EXPLAIN ANALYZE DELETE FROM users",
+                "DROP TABLE users",
+                "WITH gone AS (DELETE FROM users RETURNING id) SELECT * FROM gone",
+            ] {
+                let result = build_editor_explain_sql(ExplainSqlOptions { sql: sql.into(), ..options.clone() });
+                assert_eq!(result.reason.as_deref(), Some("unsafe"), "{db:?}: {sql}");
+            }
+        }
+        for (db, sql) in [
+            (DatabaseType::Mysql, "MERGE INTO t USING s ON s.id = t.id WHEN MATCHED THEN DELETE"),
+            (DatabaseType::Mysql, "/*! DELETE FROM users */ UPDATE users SET active = 1"),
+            (DatabaseType::Mysql, "UPDATE users SET active = 1--1; DELETE FROM users"),
+            (DatabaseType::Postgres, "REPLACE INTO t VALUES (1)"),
+            (DatabaseType::Postgres, "UPDATE t SET n = n # 1; DELETE FROM t"),
+            (DatabaseType::Postgres, "WITH ids AS (SELECT 1 # 2 AS id) DELETE FROM t; DELETE FROM ids"),
+            (DatabaseType::OpenGauss, "UPDATE users SET active = 0"),
+            (DatabaseType::Doris, "DELETE FROM users"),
+        ] {
+            let result = build_editor_explain_sql(ExplainSqlOptions {
+                database_type: Some(db),
+                format: None,
+                analyze: None,
+                sql: sql.into(),
+            });
+            assert_eq!(result.reason.as_deref(), Some("unsafe"), "{db:?}: {sql}");
+        }
     }
 
     #[test]
@@ -1936,6 +2866,51 @@ mod tests {
     }
 
     #[test]
+    fn strip_sql_comments_and_literals_dollar_quoted() {
+        // #9866: the body of a dollar-quoted literal is data, not SQL.
+        assert_eq!(strip_sql_comments_and_literals("SELECT $$hello$$ FROM t"), "SELECT         FROM t");
+        assert_eq!(strip_sql_comments_and_literals("SELECT $tag$hello$tag$ FROM t"), "SELECT         FROM t");
+        // A literal body may contain quotes, comments and its own `$` without ending early.
+        assert_eq!(
+            strip_sql_comments_and_literals("SELECT $f$ a 'b' /* c */ $$ $f$ FROM t"),
+            "SELECT                      FROM t"
+        );
+        // `$1` is a placeholder, not a literal opener.
+        assert_eq!(strip_sql_comments_and_literals("SELECT $1, $2 FROM t"), "SELECT $1, $2 FROM t");
+        // An unterminated `$$` is not a literal, so the text stays visible to the keyword scan.
+        assert_eq!(strip_sql_comments_and_literals("SELECT $$hello FROM t"), "SELECT $$hello FROM t");
+        // `$` continues an identifier, so `foo$tag$bar` is one word and not a literal.
+        assert_eq!(strip_sql_comments_and_literals("SELECT foo$tag$bar FROM t"), "SELECT foo$tag$bar FROM t");
+    }
+
+    #[test]
+    fn contains_dangerous_sql_keyword_ignores_dollar_quoted_literals() {
+        assert!(!contains_dangerous_sql_keyword("SELECT $$INSERT INTO users VALUES (1)$$ FROM t"));
+        assert!(!contains_dangerous_sql_keyword("SELECT $body$DROP TABLE users$body$ FROM t"));
+        assert!(!contains_dangerous_sql_keyword("SELECT $$it''s a DELETE$$ FROM t"));
+        // Nested dollar quotes in a tagged literal must not close it early.
+        assert!(!contains_dangerous_sql_keyword("SELECT $outer$$DELETE FROM t$$$outer$ FROM t"));
+        // An unterminated literal is malformed input and still fails closed.
+        assert!(contains_dangerous_sql_keyword("SELECT $$DELETE FROM users"));
+    }
+
+    #[test]
+    fn is_write_sql_dollar_quoted_literals_stay_read_only() {
+        for database_type in [DatabaseType::Postgres, DatabaseType::Mysql, DatabaseType::SqlServer] {
+            assert!(
+                !is_write_sql_for_database("SELECT $$INSERT INTO t VALUES(1)$$ FROM t", database_type),
+                "dollar-quoted literal must stay read-only for {database_type:?}"
+            );
+        }
+        assert!(!is_write_sql("SELECT $$DROP TABLE users$$ FROM t"));
+        // `SELECT ... INTO` still creates a table, so the write must survive.
+        assert!(is_write_sql_for_database("SELECT $$x$$ INTO backup FROM t", DatabaseType::Postgres));
+        assert!(is_write_sql_for_database("SELECT $$x$$ INTO backup FROM t", DatabaseType::SqlServer));
+        // A write after a literal is unaffected.
+        assert!(is_write_sql_for_database("SELECT $$x$$ FROM t; DELETE FROM t", DatabaseType::Postgres));
+    }
+
+    #[test]
     fn strip_sql_comments_and_literals_basic() {
         assert_eq!(strip_sql_comments_and_literals("SELECT 1"), "SELECT 1");
         assert_eq!(strip_sql_comments_and_literals("SELECT 'hello'"), "SELECT        ");
@@ -1943,6 +2918,38 @@ mod tests {
         assert_eq!(strip_sql_comments_and_literals("-- comment\nSELECT 1"), " SELECT 1");
         assert_eq!(strip_sql_comments_and_literals("/* block */ SELECT 1"), "  SELECT 1");
         assert_eq!(strip_sql_comments_and_literals("# comment\nSELECT 1"), " SELECT 1");
+    }
+
+    #[test]
+    fn strip_sql_comments_and_literals_oracle_alternative_quoted() {
+        // The quote inside q'...' is literal data, so the rest of the statement
+        // stays visible to the keyword scan instead of being swallowed by the
+        // mis-paired ordinary string.
+        let visible = strip_sql_comments_and_literals("SELECT q'[O'Reilly]' FROM t; DELETE FROM users;");
+        assert!(visible.contains("DELETE FROM users"), "{visible}");
+        let visible = strip_sql_comments_and_literals("SELECT nq'{O'Reilly}' FROM t; DELETE FROM users;");
+        assert!(visible.contains("DELETE FROM users"), "{visible}");
+        // SQL-looking text inside the literal stays literal data.
+        let hidden = strip_sql_comments_and_literals("SELECT q'[it's; DELETE FROM users;]' FROM t;");
+        assert!(!hidden.contains("DELETE"), "{hidden}");
+        // The introducer must start its own token: `aq` is one identifier, so
+        // the following literal is ordinary.
+        let visible = strip_sql_comments_and_literals("SELECT aq'[x]' FROM t; DELETE FROM users;");
+        assert!(visible.contains("DELETE FROM users"), "{visible}");
+        // An unterminated q-literal is malformed input and stays visible, so
+        // the keyword scan fails closed.
+        let visible = strip_sql_comments_and_literals("SELECT q'[O'Reilly FROM t; DELETE FROM users;");
+        assert!(visible.contains("DELETE FROM users"), "{visible}");
+    }
+
+    #[test]
+    fn oracle_proven_read_only_statement_alternative_quoted() {
+        // The mis-paired quotes previously reduced this to `SELECT q`, proving
+        // the statement read-only even though real code follows the literal.
+        assert!(!is_oracle_proven_read_only_statement("SELECT q'[O'Reilly]' FROM users; DELETE FROM users;"));
+        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users WHERE name = q'[O''Reilly]'"));
+        // SQL-looking text inside the literal is data, not a forbidden keyword.
+        assert!(is_oracle_proven_read_only_statement("SELECT * FROM users WHERE note = q'[drop table]'"));
     }
 
     #[test]
@@ -2358,6 +3365,55 @@ mod tests {
     }
 
     #[test]
+    fn check_read_only_allows_safe_session_variables_and_blocks_unsafe_set() {
+        // Safe variable assignments and session configuration
+        for sql in [
+            "SET @begin_id = 0",
+            "SET @end_id = @begin_id + 100000;",
+            "SET @begin_id = 0;\nSET @end_id = @begin_id + 100000;",
+            "SET @var := 1",
+            "SET @a = 1, @b = 2;",
+            "SET NAMES utf8mb4",
+            "SET CHARSET utf8mb4",
+            "SET CHARACTER SET utf8mb4",
+            "SET @@session.sort_buffer_size = 10000",
+            "SET @@sort_buffer_size = 10000",
+            "SET SESSION sort_buffer_size = 10000",
+            "SET sort_buffer_size = 10000",
+            "SET @val = REPLACE('hello', 'l', 'w')",
+            "SET @val = INSERT('hello', 1, 2, 'hi')",
+            "SET @val = 'DELETE FROM users'",
+        ] {
+            assert_eq!(check_read_only(sql, "readonly", DatabaseType::Mysql), Ok(()), "expected allowed SET: {sql}");
+        }
+
+        // PostgreSQL search_path and timezone
+        assert_eq!(check_read_only("SET search_path TO public, \"$user\"", "readonly", DatabaseType::Postgres), Ok(()));
+        assert_eq!(check_read_only("SET search_path = public", "readonly", DatabaseType::Postgres), Ok(()));
+        assert_eq!(check_read_only("SET TIME ZONE 'UTC'", "readonly", DatabaseType::Postgres), Ok(()));
+
+        // Unsafe SET statements
+        for sql in [
+            "SET GLOBAL max_connections = 100",
+            "SET @@global.max_connections = 100",
+            "SET @@GLOBAL.sort_buffer_size = 1000",
+            "SET PERSIST max_connections = 100",
+            "SET @@persist.max_connections = 100",
+            "SET @@persist_only.max_connections = 100",
+            "SET PASSWORD = 'secret'",
+            "SET PASSWORD FOR 'user'@'localhost' = 'secret'",
+            "SET @x = (DELETE FROM users)",
+            "SET @x = (UPDATE users SET a = 1)",
+            "SET @x = (DROP TABLE users)",
+            "SET @x = (ALTER TABLE users ADD c INT)",
+            "SET @x = (TRUNCATE TABLE users)",
+            "SET @begin_id = 0; DROP TABLE users",
+        ] {
+            assert!(check_read_only(sql, "readonly", DatabaseType::Mysql).is_err(), "expected blocked SET: {sql}");
+        }
+    }
+
+    #[test]
     fn check_read_only_only_treats_executable_comments_as_writes_for_mysql_compatible_connections() {
         let mysql_executable_comment = "SELECT 3156 /*!50000 INTO OUTFILE '/var/lib/mysql-files/dbx_ro_probe.txt' */";
         let mariadb_executable_comment =
@@ -2420,6 +3476,23 @@ mod tests {
                 &format!("DBX DYNAMODB {operation}\ntable: \"orders\""),
                 DatabaseType::DynamoDb
             ));
+        }
+    }
+
+    #[test]
+    fn classifies_dynamodb_partiql_reads_and_writes_for_read_only_protection() {
+        assert!(!is_write_sql_for_database(
+            "SELECT * FROM \"items\" WHERE \"status\"='PENDING'",
+            DatabaseType::DynamoDb
+        ));
+        assert!(!is_write_sql_for_database("-- comment\nSELECT 'UPDATE' FROM \"items\"", DatabaseType::DynamoDb));
+        for statement in [
+            "INSERT INTO \"items\" VALUE {'pk':'x'}",
+            "UPDATE \"items\" SET flag=true WHERE pk='x'",
+            "DELETE FROM \"items\" WHERE pk='x'",
+            "SELECT * FROM \"items\"; DELETE FROM \"items\" WHERE pk='x'",
+        ] {
+            assert!(is_write_sql_for_database(statement, DatabaseType::DynamoDb), "{statement}");
         }
     }
 
@@ -2503,6 +3576,53 @@ mod tests {
         assert_eq!(
             classify_search_engine_query_risk("POST /admin/cores?action=CREATE&name=x", DatabaseType::Solr),
             Some(SearchEngineQueryRisk::Dangerous)
+        );
+
+        assert_eq!(
+            classify_search_engine_query_risk("GET /_all_dbs", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::ReadOnly)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("POST /mydb/_find\n{\"selector\":{}}", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::ReadOnly)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk(
+                "POST /mydb/_bulk_get\n{\"docs\":[{\"id\":\"a\"}]}",
+                DatabaseType::CouchDb
+            ),
+            Some(SearchEngineQueryRisk::ReadOnly)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk(
+                "POST /mydb/_design/users/_view/by_name\n{\"keys\":[\"a\"]}",
+                DatabaseType::CouchDb
+            ),
+            Some(SearchEngineQueryRisk::ReadOnly)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("POST /mydb/_design/users/_info", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Write)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("POST /mydb\n{\"name\":\"doc\"}", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Write)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("PUT /mydb/doc1\n{\"name\":\"doc\"}", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Write)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("PUT /mydb", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Dangerous)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("DELETE /mydb", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Dangerous)
+        );
+        assert_eq!(
+            classify_search_engine_query_risk("DELETE /mydb/doc1", DatabaseType::CouchDb),
+            Some(SearchEngineQueryRisk::Write)
         );
         assert_eq!(
             classify_search_engine_query_risk(
@@ -2641,6 +3761,8 @@ mod tests {
             "BEGIN WORK",
             "BEGIN WORK;",
             "-- open a transaction\nBEGIN",
+            "# open a transaction\nBEGIN WORK;",
+            "START/* start */TRANSACTION;",
             "/* keep */ START TRANSACTION",
             "START TRANSACTION",
             "start transaction;",
@@ -2664,6 +3786,11 @@ mod tests {
             "BEGIN;\nUPDATE t SET a = 1;",
             "BEGIN\nDECLARE x INT;\nEND",
             "BEGIN END",
+            "BEGIN WORK SELECT 1",
+            "CREATE PROCEDURE p() BEGIN SELECT 'START TRANSACTION'; END",
+            "SELECT 'COMMIT; BEGIN'",
+            "/* START TRANSACTION */ SELECT 1",
+            "ROLLBACK TO SAVEPOINT s",
             "START REPLICA",
             "SET autocommit = 0",
             "SELECT 'BEGIN' FROM t",

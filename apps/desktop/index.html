@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="manifest" href="%BASE_URL%dbx.webmanifest" />
     <link rel="stylesheet" href="/connection-dialog-legacy.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DBX</title>
@@ -21,6 +22,39 @@
       html.dark body,
       html.dark #root {
         background-color: rgb(19 20 22);
+      }
+
+      /* Linux floating frame (see create_linux_main_window). Lives here, not in the app
+       * bundle, so the margin, rounded corners and shadow exist from the very first paint.
+       * #root is the frame: `contain: layout` makes it the containing block of the
+       * position:fixed startup/app layers. Keep the 20px in sync with LinuxResizeHandles. */
+      html.dbx-linux-floating,
+      html.dbx-linux-floating body {
+        background: transparent !important;
+      }
+
+      html.dbx-linux-floating #root {
+        position: fixed;
+        inset: 20px;
+        /* globals.css sets html, body, #root to 100%, which would override inset */
+        width: auto;
+        height: auto;
+        contain: layout;
+        overflow: hidden;
+        border-radius: 12px;
+        box-shadow:
+          0 0 0 1px rgb(0 0 0 / 0.14),
+          0 3px 12px rgb(0 0 0 / 0.16);
+      }
+
+      html.dark.dbx-linux-floating #root {
+        box-shadow:
+          0 0 0 1px rgb(255 255 255 / 0.1),
+          0 3px 12px rgb(0 0 0 / 0.45);
+      }
+
+      html.dbx-linux-floating #startup-loading {
+        min-height: 100%;
       }
 
       #startup-loading {
@@ -69,6 +103,10 @@
         }
       }
     </style>
+    <script>
+      // Injected by the Rust side only for the main window when a compositor is running.
+      if (window.__DBX_LINUX_FLOATING__) document.documentElement.classList.add("dbx-linux-floating");
+    </script>
     <script data-dbx-startup-theme>
       (() => {
         const root = document.documentElement;
@@ -247,6 +285,34 @@
             dismiss: "Got it",
             detected: "Detected",
           },
+          fr: {
+            listSeparator: ", ",
+            macTitle: "La version de WebKit de ce Mac est trop ancienne pour que DBX s'affiche correctement",
+            macBody: "DBX affiche son interface avec le WebKit intégré à macOS, et le WebKit de ce Mac est trop ancien : il lui manque des fonctionnalités CSS utilisées par DBX, l'interface s'affiche donc incorrectement.",
+            macSteps: [
+              "Ouvrez Réglages Système → Général → Mise à jour de logiciels et mettez à jour macOS vers la dernière version de Monterey (12.7.6).",
+              "Mettez Safari à jour vers la dernière version depuis le même panneau (Monterey prend en charge Safari jusqu'à la version 17.6).",
+              "Quittez complètement DBX, puis rouvrez-le.",
+            ],
+            macNote: "La mise à jour de Safari met aussi à jour le WebKit du système ; DBX n'a pas besoin d'être réinstallé.",
+            webTitle: "Ce navigateur est trop ancien pour que DBX s'affiche correctement",
+            webBody: "{engine} a été détecté, mais cette version est trop ancienne : il lui manque des fonctionnalités CSS utilisées par DBX, l'interface s'affiche donc incorrectement.",
+            webSteps: [
+              "Mettez votre navigateur à jour vers la dernière version (tout Chrome, Edge, Firefox ou Safari récent convient).",
+              "Rouvrez DBX une fois la mise à jour terminée.",
+            ],
+            desktopSteps: [
+              "Mettez votre système d'exploitation à jour vers la dernière version afin que le WebView intégré soit également mis à jour.",
+              "Quittez complètement DBX, puis rouvrez-le.",
+            ],
+            webNote: "Si votre navigateur est géré par votre entreprise et ne peut pas être mis à jour, contactez le service informatique.",
+            macBanner: "{engine} a été détecté. Certains styles peuvent s'afficher incorrectement — mettez Safari à jour depuis Réglages Système > Général > Mise à jour de logiciels, puis rouvrez DBX.",
+            desktopBanner: "{engine} a été détecté. Certains styles peuvent s'afficher incorrectement — mettez votre système d'exploitation à jour afin que son WebView intégré soit actualisé, puis rouvrez DBX.",
+            webBanner: "{engine} a été détecté. Certains styles peuvent s'afficher incorrectement — mettez votre navigateur à jour vers la dernière version, puis rouvrez.",
+            continue: "Continuer quand même (l'interface sera incorrecte)",
+            dismiss: "Compris",
+            detected: "Détecté",
+          },
         };
 
         const report = { tier: "ok", missing: [], engine: "", platform: "web", desktop: false, bypassed: false };
@@ -344,6 +410,7 @@
           for (const language of languages) {
             const tag = String(language).toLowerCase();
             if (tag.indexOf("zh") === 0) return /hant|tw|hk|mo/.test(tag) ? "zh-TW" : "zh-CN";
+            if (tag.indexOf("fr") === 0) return "fr";
             if (tag.indexOf("en") === 0) return "en";
           }
           return "en";

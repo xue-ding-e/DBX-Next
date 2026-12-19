@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { ColumnFormatterConfig } from "@/lib/dataGrid/columnFormatter";
-import { mongoDocumentGridClipboardText, mongoDocumentGridColumnTypes, mongoDocumentGridDisplayText, mongoDocumentGridEditorText, mongoDocumentGridExternalValue, mongoDocumentGridValue } from "@/lib/mongo/mongoDocumentValues";
+import {
+  buildMongoCopyDocumentFromOriginal,
+  buildMongoInsertDocument,
+  buildMongoUpdateDocument,
+  mongoDocumentGridClipboardText,
+  mongoDocumentGridColumnTypes,
+  mongoDocumentGridDisplayText,
+  mongoDocumentGridEditorText,
+  mongoDocumentGridExternalValue,
+  mongoDocumentGridValue,
+  mongoShellObjectIdToExtendedJson,
+  parseMongoInsertIdValue,
+} from "@/lib/mongo/mongoDocumentValues";
 
 function dateFormatter(timezone: string | undefined): ColumnFormatterConfig {
   return { kind: "datetime", unit: "auto", pattern: "YYYY-MM-DD HH:mm:ss", timezone };
@@ -85,5 +97,94 @@ describe("MongoDB array structure display", () => {
   it("renders out-of-range canonical dates as the raw wrapper instead of throwing", () => {
     const value = mongoDocumentGridValue({ d: { $date: { $numberLong: "9223372036854775807" } } });
     expect(mongoDocumentGridDisplayText(value)).toBe('{"d": {"$date": NumberLong("9223372036854775807")}}');
+  });
+});
+
+describe("MongoDB custom _id column support (#11523)", () => {
+  it("parses shell ObjectId wrappers into extended JSON objects", () => {
+    expect(mongoShellObjectIdToExtendedJson('ObjectId("507f1f77bcf86cd799439011")')).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+    expect(mongoShellObjectIdToExtendedJson("ObjectId('507f1f77bcf86cd799439011')")).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+    expect(mongoShellObjectIdToExtendedJson("ObjectId(507f1f77bcf86cd799439011)")).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+    expect(mongoShellObjectIdToExtendedJson('new ObjectId("507f1f77bcf86cd799439011")')).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+    expect(mongoShellObjectIdToExtendedJson("plain-string")).toBe("plain-string");
+  });
+
+  it("parses insert id values correctly", () => {
+    expect(parseMongoInsertIdValue(null)).toBeUndefined();
+    expect(parseMongoInsertIdValue(undefined)).toBeUndefined();
+    expect(parseMongoInsertIdValue("")).toBeUndefined();
+    expect(parseMongoInsertIdValue("   ")).toBeUndefined();
+    expect(parseMongoInsertIdValue("user_custom_101")).toBe("user_custom_101");
+    expect(parseMongoInsertIdValue(42)).toBe(42);
+    expect(parseMongoInsertIdValue("42")).toBe(42);
+    expect(parseMongoInsertIdValue("507f1f77bcf86cd799439011")).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+    expect(parseMongoInsertIdValue('ObjectId("507f1f77bcf86cd799439011")')).toEqual({ $oid: "507f1f77bcf86cd799439011" });
+  });
+
+  it("preserves custom _id when building insert document", () => {
+    expect(buildMongoInsertDocument(["custom-id", "test"], ["_id", "title"])).toEqual({
+      _id: "custom-id",
+      title: "test",
+    });
+    expect(buildMongoInsertDocument([1001, "test"], ["_id", "title"])).toEqual({
+      _id: 1001,
+      title: "test",
+    });
+    expect(buildMongoInsertDocument([null, "test"], ["_id", "title"])).toEqual({
+      title: "test",
+    });
+    expect(buildMongoInsertDocument(["", "test"], ["_id", "title"])).toEqual({
+      title: "test",
+    });
+  });
+
+  it("preserves edited _id when copying original document", () => {
+    const original = { _id: { $oid: "507f1f77bcf86cd799439011" }, name: "original" };
+    // _id was not edited: should be excluded when excludePrimaryKeys is true
+    expect(buildMongoCopyDocumentFromOriginal(original, ["507f1f77bcf86cd799439011", "modified"], ["_id", "name"], [false, true], { excludePrimaryKeys: true })).toEqual({
+      name: "modified",
+    });
+    // _id was edited: should be preserved even with excludePrimaryKeys
+    expect(buildMongoCopyDocumentFromOriginal(original, ["custom-clone-id", "modified"], ["_id", "name"], [true, true], { excludePrimaryKeys: true })).toEqual({
+      _id: "custom-clone-id",
+      name: "modified",
+    });
+  });
+
+  it("preserves ObjectId and Date BSON types on whole-cell edits and rejects malformed JSON (#13355)", () => {
+    const original = {
+      _id: { $oid: "507f1f77bcf86cd799439011" },
+      refId: { $oid: "507f1f77bcf86cd799439011" },
+      createdAt: { $date: "2026-10-24T00:00:00.000Z" },
+      meta: { kind: "a" },
+    };
+    const columns = ["_id", "refId", "createdAt", "meta"];
+    expect(
+      buildMongoUpdateDocument(
+        new Map([
+          [1, "507f1f77bcf86cd799439022"],
+          [2, "2026-10-24T12:30:00.000Z"],
+          [3, '{"kind":"b"}'],
+        ]),
+        columns,
+        original,
+      ),
+    ).toEqual({
+      $set: {
+        refId: { $oid: "507f1f77bcf86cd799439022" },
+        createdAt: { $date: "2026-10-24T12:30:00.000Z" },
+        meta: { kind: "b" },
+      },
+    });
+
+    // Explicitly quoted JSON string still permits intentional type change.
+    expect(buildMongoUpdateDocument(new Map([[1, '"plain-text"']]), columns, original)).toEqual({
+      $set: {
+        refId: "plain-text",
+      },
+    });
+
+    // Unquoted malformed BSON fragment must not silently downgrade to a string.
+    expect(() => buildMongoUpdateDocument(new Map([[1, '"$oid":"507f1f77bcf86cd799439022"']]), columns, original)).toThrow(/Invalid MongoDB value/);
   });
 });

@@ -5,9 +5,11 @@ import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import DataGridFilterBuilder from "@/components/grid/DataGridFilterBuilder.vue";
+import DataGridLocalFilterSummary from "@/components/grid/DataGridLocalFilterSummary.vue";
+import type { DataGridLocalFilterSummaryItem } from "@/components/grid/DataGridLocalFilterSummary.vue";
 import type { DataGridStructuredFilterRule } from "@/composables/useDataGridFilterBuilder";
 import type { DataGridContextFilterMode } from "@/lib/dataGrid/dataGridSql";
-import type { DataGridDistinctValueSuggestionState, DataGridDistinctValueSuggestionTarget } from "@/lib/dataGrid/dataGridDistinctValueSuggestions";
+import type { DataGridDistinctValueSource, DataGridDistinctValueSuggestionState, DataGridDistinctValueSuggestionTarget } from "@/lib/dataGrid/dataGridDistinctValueSuggestions";
 import type { DataGridLocalFilterOption } from "@/lib/dataGrid/dataGridLocalColumnFilterState";
 import { DATA_GRID_TEXT_FILTER_PANEL_HEIGHT_MAX, DATA_GRID_TEXT_FILTER_PANEL_HEIGHT_MIN } from "@/lib/dataGrid/dataGridTextFilterPanel";
 
@@ -17,11 +19,15 @@ const props = defineProps<{
   rules: DataGridStructuredFilterRule[];
   columns: string[];
   filteredColumns: string[];
+  commentByColumn?: ReadonlyMap<string, string>;
   modeOptions: Array<{ value: DataGridContextFilterMode; labelKey: string }>;
   columnSearch: string;
   applyOnlyBusy?: boolean;
   disabled?: boolean;
   valueSuggestions?: DataGridDistinctValueSuggestionState;
+  hasLocalColumnFilters?: boolean;
+  localFilterCount?: number;
+  localFilterSummaries?: DataGridLocalFilterSummaryItem[];
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +39,7 @@ const emit = defineEmits<{
   apply: [];
   reset: [];
   clear: [];
+  clearLocalFilter: [columnIndex?: number];
   copySql: [];
   removeRule: [id: string];
   moveRule: [id: string, targetIndex: number];
@@ -40,10 +47,12 @@ const emit = defineEmits<{
   openValueSuggestions: [id: string, target: DataGridDistinctValueSuggestionTarget];
   closeValueSuggestions: [];
   updateValueSuggestionSearch: [value: string];
+  updateValueSuggestionSource: [source: DataGridDistinctValueSource];
   selectValueSuggestion: [option: DataGridLocalFilterOption];
   toggleValueSuggestion: [option: DataGridLocalFilterOption];
   toggleAllValueSuggestions: [];
   applyValueSuggestions: [];
+  customModeOrder: [];
 }>();
 
 const { t } = useI18n();
@@ -145,6 +154,7 @@ watch(
 
 <template>
   <section data-grid-text-filter-workbench class="relative flex shrink-0 flex-col border-b bg-muted/10 text-foreground" :style="panelStyle">
+    <slot name="filter-group-controls" />
     <div
       ref="rulesScrollerRef"
       data-filter-rules-scroll
@@ -154,6 +164,7 @@ watch(
       @keydown="addRuleFromBlankArea"
       @pointerdown.self="focusRulesArea"
     >
+      <DataGridLocalFilterSummary v-if="hasLocalColumnFilters" class="mb-1.5" :count="localFilterCount ?? 0" :summaries="localFilterSummaries ?? []" @clear-all="emit('clearLocalFilter')" @clear-column="(columnIndex) => emit('clearLocalFilter', columnIndex)" />
       <DataGridFilterBuilder
         class="min-w-[520px]"
         :rules="rules"
@@ -161,6 +172,7 @@ watch(
         :apply-only-busy="applyOnlyBusy"
         :columns="columns"
         :filtered-columns="filteredColumns"
+        :comment-by-column="commentByColumn"
         :mode-options="modeOptions"
         :column-search="columnSearch"
         :disabled="disabled"
@@ -180,10 +192,12 @@ watch(
         @open-value-suggestions="(id, target) => emit('openValueSuggestions', id, target)"
         @close-value-suggestions="emit('closeValueSuggestions')"
         @update-value-suggestion-search="emit('updateValueSuggestionSearch', $event)"
+        @update-value-suggestion-source="emit('updateValueSuggestionSource', $event)"
         @select-value-suggestion="emit('selectValueSuggestion', $event)"
         @toggle-value-suggestion="emit('toggleValueSuggestion', $event)"
         @toggle-all-value-suggestions="emit('toggleAllValueSuggestions')"
         @apply-value-suggestions="emit('applyValueSuggestions')"
+        @custom-mode-order="emit('customModeOrder')"
       />
     </div>
 

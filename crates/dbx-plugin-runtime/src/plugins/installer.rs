@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::Utc;
+use dbx_platform::fs_retry::{rename_with_transient_lock_retry, retry_transient_lock, TRANSIENT_LOCK_RETRY_DELAYS};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fs2::FileExt;
 use semver::Version;
@@ -468,8 +469,16 @@ impl PluginPackageInstaller {
                 // and discovery does not see it any more. An antivirus scanner holding a freshly
                 // extracted binary may fail this rename with error 5 / 32, hence the retry, and a
                 // rename that keeps failing leaves the container untouched for a clean failure.
-                retry_transient_lock(delays, || rename(&plugin_dir, &tombstone))
-                    .map_err(|error| format!("Failed to uninstall plugin '{plugin_id}': {error}"))?;
+                retry_transient_lock(delays, || {
+                    let res = rename(&plugin_dir, &tombstone);
+                    if let Err(ref err) = res {
+                        if cfg!(windows) && err.raw_os_error() == Some(5) {
+                            ensure_tree_writable(&plugin_dir);
+                        }
+                    }
+                    res
+                })
+                .map_err(|error| format!("Failed to uninstall plugin '{plugin_id}': {error}"))?;
             }
             self.sweep_plugin_trash(delays, &mut remove_dir_all);
             Ok(())
@@ -498,6 +507,12 @@ impl PluginPackageInstaller {
             let removed = retry_transient_lock(delays, || match remove_dir_all(&tombstone) {
                 // Already gone (or not a directory): nothing left to clean up.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    if cfg!(windows) && error.raw_os_error() == Some(5) {
+                        ensure_tree_writable(&tombstone);
+                    }
+                    Err(error)
+                }
                 result => result,
             });
             if let Err(error) = removed {
@@ -554,6 +569,9 @@ impl PluginPackageInstaller {
         make_backend_executable(&compatibility.backend_executable)?;
 
         let update_guard = self.lifecycle.as_ref().map(|lifecycle| lifecycle.begin_update(&manifest.id)).transpose()?;
+        if let Some(guard) = &update_guard {
+            guard.drain_runtimes()?;
+        }
         let container_dir = self.root_dir.join(&manifest.id);
         migrate_legacy_container(&container_dir)?;
         let versions_dir = container_dir.join(VERSIONS_DIR);
@@ -691,6 +709,9 @@ impl PluginPackageInstaller {
 
     fn rollback_locked(&self, plugin_id: &str) -> Result<PluginRollbackResult, String> {
         let update_guard = self.lifecycle.as_ref().map(|lifecycle| lifecycle.begin_update(plugin_id)).transpose()?;
+        if let Some(guard) = &update_guard {
+            guard.drain_runtimes()?;
+        }
         let container_dir = self.root_dir.join(plugin_id);
         let current = read_latest_activation(&container_dir)?
             .ok_or_else(|| format!("Plugin '{plugin_id}' does not have an active version"))?;
@@ -1135,32 +1156,25 @@ fn open_install_lock(root_dir: &Path) -> Result<File, String> {
         .map_err(|error| error.to_string())
 }
 
-// Antivirus scanners briefly hold handles on freshly extracted plugin binaries, which fails
-// directory renames with ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32); the scan
-// normally finishes well inside this retry window.
-const TRANSIENT_LOCK_RETRY_DELAYS: [Duration; 3] =
-    [Duration::from_millis(200), Duration::from_millis(400), Duration::from_millis(800)];
-
-pub(crate) fn rename_with_transient_lock_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    retry_transient_lock(&TRANSIENT_LOCK_RETRY_DELAYS, || std::fs::rename(src, dst))
-}
-
-fn retry_transient_lock<T>(
-    delays: &[Duration],
-    mut operation: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    for delay in delays {
-        match operation() {
-            Ok(value) => return Ok(value),
-            Err(error) if cfg!(windows) && is_windows_lock_error(&error) => std::thread::sleep(*delay),
-            Err(error) => return Err(error),
+#[allow(clippy::permissions_set_readonly_false)]
+fn ensure_tree_writable(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
         }
     }
-    operation()
-}
-
-fn is_windows_lock_error(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(5 | 32))
+    if path.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                ensure_tree_writable(&entry.path());
+            }
+        }
+    }
 }
 
 /// Tombstone path for one logical uninstall: `.trash/<plugin id>`, or `.trash/<plugin id>-<n>`, the
@@ -1294,7 +1308,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::{
-        is_activation_record_file, read_install_identity, retry_transient_lock, sha256_hex,
+        ensure_tree_writable, is_activation_record_file, read_install_identity, sha256_hex,
         validate_package_expectation, write_json_atomically, PluginInstallPolicy, PluginPackageExpectation,
         PluginPackageInstaller, PluginSignatureStatus, PluginTrustStore, ACTIVATIONS_DIR, INSTALL_LOCK_FILE,
         PLUGIN_CHECKSUMS_FILE, PLUGIN_SIGNATURE_FILE, PLUGIN_TRASH_DIR, VERSIONS_DIR,
@@ -2144,67 +2158,6 @@ mod tests {
         output.into_inner()
     }
 
-    #[test]
-    #[cfg(windows)]
-    fn transient_lock_retry_recovers_from_windows_lock_errors() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        for code in [5, 32] {
-            let attempts = AtomicUsize::new(0);
-            let result = retry_transient_lock(&[Duration::ZERO, Duration::ZERO, Duration::ZERO], || {
-                if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
-                    Err(std::io::Error::from_raw_os_error(code))
-                } else {
-                    Ok(())
-                }
-            });
-            assert!(result.is_ok());
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        }
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn transient_lock_retry_returns_last_error_after_exhausting_delays() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let attempts = AtomicUsize::new(0);
-        let result: std::io::Result<()> = retry_transient_lock(&[Duration::ZERO], || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Err(std::io::Error::from_raw_os_error(5))
-        });
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-    }
-
-    #[test]
-    fn transient_lock_retry_does_not_retry_other_errors() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let attempts = AtomicUsize::new(0);
-        let result: std::io::Result<()> = retry_transient_lock(&[Duration::ZERO; 3], || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Err(std::io::Error::from_raw_os_error(2))
-        });
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(2));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn transient_lock_retry_treats_windows_lock_codes_as_final_on_unix() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Raw code 5 on Unix is EIO, not a Windows lock error, so the retry gate must leave it final.
-        let attempts = AtomicUsize::new(0);
-        let result: std::io::Result<()> = retry_transient_lock(&[Duration::ZERO; 3], || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Err(std::io::Error::from_raw_os_error(5))
-        });
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
-    }
-
     /// Sorted `.trash` entries, so tombstone assertions are deterministic.
     fn trash_entries(root: &Path) -> Vec<String> {
         let mut names = std::fs::read_dir(root.join(PLUGIN_TRASH_DIR))
@@ -2367,5 +2320,23 @@ mod tests {
         // The store stays usable: a reinstall does not collide with the pending tombstone.
         installer.install_bytes(&package("1.0.0", None, false), PluginInstallPolicy::LocalDevelopment).unwrap();
         assert_eq!(registry.list_installed().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ensure_tree_writable_clears_readonly_flags_recursively() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("readonly_dir");
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("binary.exe");
+        std::fs::write(&file, b"test").unwrap();
+
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+
+        ensure_tree_writable(&dir);
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
     }
 }

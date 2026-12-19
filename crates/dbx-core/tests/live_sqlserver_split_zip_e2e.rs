@@ -15,13 +15,15 @@ use dbx_core::connection::AppState;
 use dbx_core::database_export::{export_database_sql_core, DatabaseExportOutputCompression, DatabaseExportRequest};
 use dbx_core::models::connection::DatabaseType;
 use dbx_core::sql::SqlFileRequest;
-use dbx_core::sql_file_import::execute_sql_file_paths;
+use dbx_core::sql_file_import::execute_sql_file_zip_package_paths;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 fn live_sqlserver_config(id: &str, database: &str) -> dbx_core::models::connection::ConnectionConfig {
     dbx_core::models::connection::ConnectionConfig {
+        oracle_oci_nls_lang: None,
+        oracle_oci_tns_admin: None,
         docs_notes_path: None,
         id: id.to_string(),
         name: id.to_string(),
@@ -46,7 +48,11 @@ fn live_sqlserver_config(id: &str, database: &str) -> dbx_core::models::connecti
         transport_layers: Vec::new(),
         connect_timeout_secs: 10,
         query_timeout_secs: 30,
+
+        write_timeout_secs: 0,
         idle_timeout_secs: 60,
+        manual_transaction_timeout_secs: 300,
+        idle_disconnect_secs: 0,
         keepalive_interval_secs: 0,
         ssl: false,
         ca_cert_path: String::new(),
@@ -66,6 +72,7 @@ fn live_sqlserver_config(id: &str, database: &str) -> dbx_core::models::connecti
         redis_scan_page_size: None,
         redis_database_aliases: Default::default(),
         redis_key_templates: Vec::new(),
+        redis_key_filter: None,
         redis_key_grouping: None,
         etcd_endpoints: String::new(),
         gbase_server: String::new(),
@@ -82,9 +89,14 @@ fn live_sqlserver_config(id: &str, database: &str) -> dbx_core::models::connecti
         read_only: false,
         is_production: false,
         production_databases: vec![],
+        production_badge_scope: None,
+        watermark: None,
         show_system_schemas: false,
         database_info: None,
         sidebar_auto_load_all_tables: false,
+        show_database_links: None,
+        show_native_jobs: None,
+        show_user_admin: None,
     }
 }
 
@@ -121,6 +133,7 @@ async fn manual_e2e_sqlserver_default_split_zip_export_then_import_skip_relation
         schema: String::new(),
         file_path: zip_path.to_string_lossy().to_string(),
         selected_tables: Vec::new(),
+        selected_objects: None,
         excluded_tables: Vec::new(),
         include_structure: true,
         include_data: true,
@@ -128,13 +141,19 @@ async fn manual_e2e_sqlserver_default_split_zip_export_then_import_skip_relation
         include_create_database: false,
         drop_table_if_exists: true,
         omit_auto_increment: false,
+        omit_database_qualifier: false,
+        preserve_original_language: false,
         fail_on_error: true,
         prevent_overwrite: false,
         output_compression: DatabaseExportOutputCompression::None,
         snapshot_session_id: None,
         batch_size: 1000,
         split_max_mb: Some(1),
+        row_limit_per_table: None,
+        row_limit_sort_column: None,
+        row_limit_sort_descending: false,
         insert_dialect: Default::default(),
+        insert_mode: Default::default(),
     };
 
     let progress_log = std::sync::Mutex::new(Vec::new());
@@ -220,12 +239,21 @@ async fn manual_e2e_sqlserver_default_split_zip_export_then_import_skip_relation
         // constraint bypass runs `ALTER TABLE ... NOCHECK CONSTRAINT ALL`
         // before the import and `WITH NOCHECK CHECK CONSTRAINT ALL` after.
         skip_relational_constraints: true,
+        failure_log_enabled: true,
+        resolve_includes: false,
+        mysql_disable_autocommit: false,
+        encoding: Default::default(),
     };
 
     let file_path_refs: Vec<&std::path::Path> = extracted_paths.iter().map(|path| path.as_path()).collect();
     let import_progress_log = std::sync::Mutex::new(Vec::new());
     let started_at = Instant::now();
-    let import_result = execute_sql_file_paths(
+    // Use the dedicated ZIP-package entry point, exactly as the desktop/web
+    // dispatch sites now do once `is_zip_package` is correctly derived from
+    // these extracted part paths (see PR #10632 review: routing previously
+    // fell through to `execute_sql_file_paths`, silently losing the
+    // persistent splitter across parts this whole flow is meant to exercise).
+    let import_result = execute_sql_file_zip_package_paths(
         &reimport_state,
         &import_request,
         &file_path_refs,

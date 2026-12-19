@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import type { ObjectIconKind } from "@/components/icons/objectIcons";
+import ObjectIcon from "@/components/icons/ObjectIcon.vue";
 import { computed, nextTick, ref, watch } from "vue";
-import type { HTMLAttributes } from "vue";
+import type { ComponentPublicInstance, HTMLAttributes } from "vue";
 import { Check, ChevronDown, Search, X } from "@lucide/vue";
 import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
@@ -23,7 +25,9 @@ const props = withDefaults(
     loadingText?: string;
     loading?: boolean;
     disabled?: boolean;
+    deferPopup?: boolean;
     allowCustom?: boolean;
+    objectKind?: ObjectIconKind;
     triggerVariant?: ButtonVariants["variant"];
     triggerClass?: HTMLAttributes["class"];
     triggerIconClass?: HTMLAttributes["class"];
@@ -62,15 +66,27 @@ const emit = defineEmits<{
   "option-leave": [];
 }>();
 
-defineSlots<{
+const slots = defineSlots<{
   "trigger-label"?(props: { value: string; label: string; loading: boolean }): any;
+  "option-action"?(props: { option: string; label: string }): any;
   "option-label"?(props: { option: string; label: string }): any;
   "custom-option-label"?(props: { value: string }): any;
 }>();
 
 const open = ref(false);
+// On dense grids, instantiate the floating layer only for cells that are used.
+// Keep it alive on close for keyboard navigation and focus restoration.
+const popupMounted = ref(!props.deferPopup || props.clearable || !!props.objectKind || !!slots["trigger-label"]);
+watch(
+  open,
+  (value) => {
+    if (value) popupMounted.value = true;
+  },
+  { flush: "sync" },
+);
 const searchText = ref("");
 const searchInput = ref<InstanceType<typeof Input>>();
+const triggerButton = ref<ComponentPublicInstance | HTMLElement>();
 const listContainer = ref<HTMLDivElement>();
 const listCard = ref<HTMLElement>();
 const helpPanel = ref<{ element?: HTMLElement }>();
@@ -78,6 +94,79 @@ const highlightIndex = ref(-1);
 const activeHelpOption = ref<string>();
 const helpPanelOffsetTop = ref(0);
 const { t } = useI18n();
+
+let shouldFocusAdjacentOnClose = false;
+let tabDirection: 1 | -1 = 1;
+let focusRestoreElement: HTMLElement | null = null;
+
+function getTriggerElement(): HTMLElement | undefined {
+  const target = triggerButton.value;
+  if (!target) return undefined;
+  if (target instanceof HTMLElement) return target;
+  return target.$el instanceof HTMLElement ? target.$el : undefined;
+}
+
+function getFocusableElements(): HTMLElement[] {
+  const selector =
+    'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [contenteditable="true"]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"]):not([disabled])';
+  return Array.from(document.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+    if (listCard.value?.contains(el)) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
+    return style.display !== "none" && style.visibility !== "hidden";
+  });
+}
+
+function focusAdjacentElement(direction: 1 | -1) {
+  const trigger = getTriggerElement();
+  if (!trigger) return;
+  const elements = getFocusableElements();
+  const index = elements.indexOf(trigger);
+  if (index >= 0) {
+    const target = elements[index + direction];
+    if (target) {
+      target.focus();
+      return;
+    }
+  }
+  trigger.focus();
+}
+
+function handleCloseAutoFocus(event: Event) {
+  if (!shouldFocusAdjacentOnClose) return;
+  event.preventDefault();
+  const dir = tabDirection;
+  shouldFocusAdjacentOnClose = false;
+  focusAdjacentElement(dir);
+}
+
+function isPrintableCharacterKey(event: KeyboardEvent): boolean {
+  return event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey && event.key !== " " && !event.isComposing && event.key !== "Process" && event.keyCode !== 229;
+}
+
+function handleTriggerKeydown(event: KeyboardEvent) {
+  if (props.disabled) return;
+  if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+  if ((event.key === "Backspace" || event.key === "Delete") && props.clearable && props.modelValue) {
+    event.preventDefault();
+    emit("update:modelValue", "");
+    return;
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    open.value = true;
+    return;
+  }
+  if (isPrintableCharacterKey(event)) {
+    event.preventDefault();
+    if (open.value) {
+      searchText.value += event.key;
+    } else {
+      searchText.value = event.key;
+      open.value = true;
+    }
+  }
+}
 
 const selectedLabel = computed(() => {
   if (!props.modelValue && !props.options.includes("")) return props.placeholder;
@@ -127,18 +216,42 @@ watch(open, async (value) => {
     searchText.value = "";
     highlightIndex.value = -1;
     activeHelpOption.value = undefined;
+    const restoreTarget = focusRestoreElement;
+    focusRestoreElement = null;
+    if (shouldFocusAdjacentOnClose) {
+      const dir = tabDirection;
+      shouldFocusAdjacentOnClose = false;
+      await nextTick();
+      focusAdjacentElement(dir);
+    } else if (restoreTarget) {
+      // Reka's modal popover refocuses the trigger synchronously on close, so
+      // the restore must land on the next tick to win for shortcut-opened
+      // dropdowns.
+      await nextTick();
+      if (restoreTarget.isConnected) restoreTarget.focus();
+    }
     return;
+  }
+  if (searchText.value) {
+    highlightIndex.value = optionCount() > 0 ? 0 : -1;
+    activateHelpForHighlightedOption();
+  } else {
+    highlightSelectedOption();
+    activateInitialHelpOption();
   }
   await nextTick();
   const input = searchInput.value?.$el as HTMLInputElement | undefined;
   input?.focus();
-  highlightAndScrollSelectedOption();
-  activateInitialHelpOption();
+  if (input) {
+    const len = input.value.length;
+    input.setSelectionRange?.(len, len);
+  }
+  void scrollHighlightedOptionIntoView();
 });
 
 watch(searchText, () => {
   if (!open.value) return;
-  highlightIndex.value = 0;
+  highlightIndex.value = optionCount() > 0 ? 0 : -1;
   activeHelpOption.value = searchableSelectKeyboardTooltipOption(filteredOptions.value, 0, props.optionTooltip);
 });
 
@@ -216,6 +329,7 @@ function optionCount() {
 }
 
 function handleKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
   if (event.key === "ArrowDown") {
     event.preventDefault();
     const total = optionCount();
@@ -236,14 +350,40 @@ function handleKeydown(event: KeyboardEvent) {
     } else {
       selectCustomOption();
     }
+  } else if (event.key === "Tab") {
+    event.preventDefault();
+    if (highlightIndex.value >= 0 && highlightIndex.value < optionCount()) {
+      if (highlightIndex.value < filteredOptions.value.length) {
+        selectOrClearOption(filteredOptions.value[highlightIndex.value]);
+      } else {
+        selectCustomOption();
+      }
+    } else {
+      open.value = false;
+    }
+    shouldFocusAdjacentOnClose = true;
+    tabDirection = event.shiftKey ? -1 : 1;
   } else if (event.key === "Escape") {
     open.value = false;
   }
 }
+
+defineExpose({
+  openDropdown: () => {
+    if (props.disabled) return false;
+    focusRestoreElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    open.value = true;
+    return true;
+  },
+});
 </script>
 
 <template>
-  <Popover v-model:open="open">
+  <Button v-if="!popupMounted" ref="triggerButton" type="button" aria-haspopup="dialog" aria-expanded="false" :variant="triggerVariant" :disabled="disabled" :title="selectedLabel" :class="cn('relative', triggerBaseClass, triggerClass)" @keydown="handleTriggerKeydown" @click="open = true">
+    <span class="truncate">{{ loading ? loadingText : selectedLabel }}</span>
+    <ChevronDown :class="cn('shrink-0 opacity-60', triggerIconClass)" />
+  </Button>
+  <Popover v-else v-model:open="open">
     <PopoverTrigger as-child>
       <!--
         Keep the trigger Button as the outermost element: triggerClass carries the layout
@@ -254,9 +394,10 @@ function handleKeydown(event: KeyboardEvent) {
         which is also why the old in-trigger @pointerdown.stop never fired; @click.stop
         keeps Reka's bubble-phase trigger onClick (onOpenToggle) from opening the dropdown.
       -->
-      <Button type="button" :variant="triggerVariant" :disabled="disabled" :title="selectedLabel" :class="cn('relative', triggerBaseClass, triggerClass)">
+      <Button ref="triggerButton" type="button" :variant="triggerVariant" :disabled="disabled" :title="selectedLabel" :class="cn('relative', triggerBaseClass, triggerClass)" @keydown="handleTriggerKeydown">
+        <ObjectIcon v-if="objectKind" :kind="objectKind" />
         <slot name="trigger-label" :value="modelValue" :label="selectedLabel" :loading="loading">
-          <span class="truncate">{{ loading ? loadingText : selectedLabel }}</span>
+          <span class="truncate" :class="{ 'flex-1 text-left': objectKind }">{{ loading ? loadingText : selectedLabel }}</span>
         </slot>
         <ChevronDown :class="cn('shrink-0 opacity-60', clearable && !disabled && modelValue && 'invisible', triggerIconClass)" />
         <span
@@ -270,7 +411,7 @@ function handleKeydown(event: KeyboardEvent) {
         </span>
       </Button>
     </PopoverTrigger>
-    <PopoverContent :align="SEARCHABLE_SELECT_HELP_PANEL_ALIGN" :class="cn('w-auto max-w-[calc(100vw-1rem)] border-0 bg-transparent p-0 shadow-none ring-0', contentClass)" :style="contentStyle">
+    <PopoverContent :align="SEARCHABLE_SELECT_HELP_PANEL_ALIGN" :class="cn('w-auto max-w-[calc(100vw-1rem)] border-0 bg-transparent p-0 shadow-none ring-0', contentClass)" :style="contentStyle" @close-auto-focus="handleCloseAutoFocus">
       <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
         <div ref="listCard" :class="cn('shrink-0 rounded-md border bg-popover p-1.5 shadow-md', listClass)">
           <div class="relative rounded-md border bg-background">
@@ -283,35 +424,39 @@ function handleKeydown(event: KeyboardEvent) {
               {{ loadingText }}
             </div>
             <template v-else-if="filteredOptions.length">
-              <button
-                v-for="(option, index) in filteredOptions"
-                :key="option"
-                type="button"
-                :title="optionTooltip(option) ? undefined : optionTitle(option)"
-                :class="
-                  cn(
-                    'group flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:outline-none',
-                    props.itemClass,
-                    index === highlightIndex && 'bg-accent text-accent-foreground',
-                  )
-                "
-                @pointerenter="activateHelpForOption(option)"
-                @click="selectOrClearOption(option)"
-              >
-                <span class="relative h-3.5 w-3.5 shrink-0">
-                  <Check :class="cn('absolute inset-0 h-3.5 w-3.5', option !== modelValue ? 'opacity-0' : clearSelectedOption ? 'opacity-100 group-hover:opacity-0 group-focus-visible:opacity-0' : 'opacity-100')" />
-                  <X v-if="clearSelectedOption && option === modelValue" class="absolute inset-0 h-3.5 w-3.5 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
-                </span>
-                <!-- Keep custom labels inside the flex row so long content cannot overlap adjacent UI. -->
-                <div class="dbx-searchable-select-option-label min-w-0 flex-1 overflow-hidden">
-                  <slot name="option-label" :option="option" :label="displayName?.(option)">
-                    <span class="block truncate">{{ displayName?.(option) }}</span>
-                  </slot>
-                </div>
-              </button>
+              <div v-for="(option, index) in filteredOptions" :key="option" class="flex min-w-0 items-center">
+                <button
+                  type="button"
+                  tabindex="-1"
+                  :title="optionTooltip(option) ? undefined : optionTitle(option)"
+                  :class="
+                    cn(
+                      'group flex h-8 w-full flex-1 min-w-0 items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:outline-none',
+                      props.itemClass,
+                      index === highlightIndex && 'bg-accent text-accent-foreground',
+                    )
+                  "
+                  @pointerenter="activateHelpForOption(option)"
+                  @click="selectOrClearOption(option)"
+                >
+                  <span class="relative h-3.5 w-3.5 shrink-0">
+                    <Check :class="cn('absolute inset-0 h-3.5 w-3.5', option !== modelValue ? 'opacity-0' : clearSelectedOption ? 'opacity-100 group-hover:opacity-0 group-focus-visible:opacity-0' : 'opacity-100')" />
+                    <X v-if="clearSelectedOption && option === modelValue" class="absolute inset-0 h-3.5 w-3.5 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+                  </span>
+                  <ObjectIcon v-if="objectKind" :kind="objectKind" />
+                  <!-- Keep custom labels inside the flex row so long content cannot overlap adjacent UI. -->
+                  <div class="dbx-searchable-select-option-label min-w-0 flex-1 overflow-hidden">
+                    <slot name="option-label" :option="option" :label="displayName?.(option)">
+                      <span class="block truncate">{{ displayName?.(option) }}</span>
+                    </slot>
+                  </div>
+                </button>
+                <slot name="option-action" :option="option" :label="displayName?.(option)" />
+              </div>
               <button
                 v-if="canSelectCustom"
                 type="button"
+                tabindex="-1"
                 :title="customOptionValue"
                 :class="
                   cn(
@@ -334,6 +479,7 @@ function handleKeydown(event: KeyboardEvent) {
             <button
               v-else-if="canSelectCustom"
               type="button"
+              tabindex="-1"
               :title="customOptionValue"
               :class="
                 cn(

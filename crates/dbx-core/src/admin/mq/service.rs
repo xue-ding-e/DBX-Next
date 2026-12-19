@@ -198,6 +198,18 @@ pub async fn mq_get_topic_stats_core(state: &AppState, conn_id: &str, topic: Top
     adapter.get_topic_stats(&topic).await
 }
 
+pub async fn mq_get_topic_message_counts_core(
+    state: &AppState,
+    conn_id: &str,
+    topic_names: Vec<String>,
+) -> Result<std::collections::HashMap<String, u64>, String> {
+    if topic_names.is_empty() || topic_names.len() > 100 {
+        return Err("Expected 1 to 100 topic names".to_string());
+    }
+    let adapter = get_adapter(state, conn_id).await?;
+    adapter.get_topic_message_counts(&topic_names).await
+}
+
 pub async fn mq_get_topic_internal_stats_core(
     state: &AppState,
     conn_id: &str,
@@ -753,6 +765,17 @@ pub async fn mq_get_cluster_info_core(state: &AppState, conn_id: &str) -> Result
     adapter.get_cluster_info().await
 }
 
+pub async fn mq_get_broker_config_core(
+    state: &AppState,
+    conn_id: &str,
+    broker_id: i32,
+) -> Result<serde_json::Value, String> {
+    if broker_id < 0 {
+        return Err("Broker ID must be non-negative".to_string());
+    }
+    get_adapter(state, conn_id).await?.get_broker_config(broker_id).await
+}
+
 pub async fn mq_get_topic_route_core(
     state: &AppState,
     conn_id: &str,
@@ -921,6 +944,8 @@ mod tests {
 
     fn mq_connection(read_only: bool) -> ConnectionConfig {
         ConnectionConfig {
+            oracle_oci_nls_lang: None,
+            oracle_oci_tns_admin: None,
             docs_notes_path: None,
             id: "readonly-mq".to_string(),
             name: "Read only MQ".to_string(),
@@ -941,13 +966,19 @@ mod tests {
             visible_schemas: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
+            show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: 5,
             query_timeout_secs: 30,
+            write_timeout_secs: 0,
             idle_timeout_secs: 60,
+            manual_transaction_timeout_secs: 300,
+            idle_disconnect_secs: 0,
             keepalive_interval_secs: crate::models::connection::default_keepalive_interval_secs(),
             ssl: false,
             ca_cert_path: String::new(),
@@ -967,6 +998,7 @@ mod tests {
             redis_scan_page_size: None,
             redis_database_aliases: Default::default(),
             redis_key_templates: Vec::new(),
+            redis_key_filter: None,
             redis_key_grouping: None,
             etcd_endpoints: String::new(),
             gbase_server: String::new(),
@@ -987,6 +1019,8 @@ mod tests {
             read_only,
             is_production: false,
             production_databases: Vec::new(),
+            production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -1029,6 +1063,7 @@ mod tests {
                 payload_base64: "eA==".into(),
                 payload_text: Some("x".into()),
                 headers: Default::default(),
+                properties: None,
                 partition: None,
                 exchange: None,
                 routing_key: None,

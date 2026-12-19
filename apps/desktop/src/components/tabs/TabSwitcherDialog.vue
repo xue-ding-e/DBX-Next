@@ -12,6 +12,7 @@ const props = defineProps<{
   tabs: QueryTab[];
   selectedIndex: number;
   shortcutHint: string;
+  reverseShortcutHint?: string;
 }>();
 
 const emit = defineEmits<{
@@ -52,7 +53,7 @@ watch(
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="fixed inset-0 z-[100] flex items-start justify-center pt-[18vh]" @mousedown.self="emit('update:open', false)">
+    <div v-if="open" data-slot="dialog-overlay" class="fixed inset-0 z-[100] flex items-start justify-center pt-[18vh]" @mousedown.self="emit('update:open', false)">
       <div class="w-[420px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border bg-popover shadow-2xl" role="listbox" :aria-label="t('tabs.switcherTitle')">
         <div class="border-b px-3 py-2 text-xs font-medium text-muted-foreground">{{ t("tabs.switcherTitle") }}</div>
         <div ref="listRef" class="max-h-[60vh] overflow-y-auto p-1">
@@ -77,12 +78,16 @@ watch(
             <span class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{{ tabModeLabel(tab, t) }}</span>
           </div>
         </div>
-        <div class="flex items-center justify-between border-t px-3 py-1.5 text-xs text-muted-foreground">
-          <span>
-            <kbd class="rounded bg-muted px-1.5 py-0.5">{{ shortcutHint }}</kbd>
-            {{ t("tabs.switcherHint") }}
-          </span>
-          <span><kbd class="rounded bg-muted px-1.5 py-0.5">Esc</kbd> {{ t("quickOpen.close") }}</span>
+        <div class="flex items-end justify-between gap-2 border-t px-3 py-1.5 text-xs text-muted-foreground">
+          <div class="flex min-w-0 flex-wrap items-center gap-1">
+            <kbd data-tab-switcher-shortcut-hint class="rounded bg-muted px-1.5 py-0.5">{{ shortcutHint }}</kbd>
+            <template v-if="reverseShortcutHint">
+              <span aria-hidden="true">/</span>
+              <kbd data-tab-switcher-reverse-shortcut-hint class="rounded bg-muted px-1.5 py-0.5">{{ reverseShortcutHint }}</kbd>
+            </template>
+            <span>{{ t("tabs.switcherHint") }}</span>
+          </div>
+          <span class="shrink-0"><kbd class="rounded bg-muted px-1.5 py-0.5">Esc</kbd> {{ t("quickOpen.close") }}</span>
         </div>
       </div>
     </div>

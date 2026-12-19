@@ -25,6 +25,7 @@ export interface BackendError {
   /** Compatibility provenance. New callers should prefer origin metadata. */
   source: string;
   operationOutcome: "not_started" | "unknown";
+  transactionOutcome?: "committed" | "rolled_back" | "unknown";
   origin?: {
     subsystem: string;
     adapter: string;
@@ -161,6 +162,7 @@ function isBackendError(value: unknown): value is BackendError {
     }
   }
   if (candidate.detail !== undefined && typeof candidate.detail !== "string") return false;
+  if (candidate.transactionOutcome !== undefined && !["committed", "rolled_back", "unknown"].includes(String(candidate.transactionOutcome))) return false;
   // Optional driver-reported position. Malformed values are rejected so a
   // corrupted envelope never drives a wrong editor jump, while a missing field
   // stays valid (all non-PostgreSQL errors and older backends).
@@ -191,7 +193,13 @@ export function normalizeBackendError(error: unknown): BackendError | null {
 export function isManualTransactionSessionExpired(error: unknown): boolean {
   if (normalizeBackendError(error)?.code === MANUAL_TRANSACTION_SESSION_EXPIRED_CODE) return true;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-  return message?.startsWith("Transaction session not found or expired;") === true || message === "Transaction was auto-rolled back due to 5 minutes of inactivity";
+  return (
+    message?.startsWith("Transaction session not found or expired;") === true ||
+    // Current backend idle-rollback message, plus the pre-0.6.70 wording that
+    // hardcoded the five-minute timeout.
+    message === "Transaction was auto-rolled back due to inactivity" ||
+    message === "Transaction was auto-rolled back due to 5 minutes of inactivity"
+  );
 }
 
 export function isUnsupportedManualTransactionMethod(error: unknown): boolean {

@@ -43,6 +43,8 @@ pub struct EditableQueryColumn {
     #[serde(default, skip_serializing_if = "is_false")]
     pub star: bool,
     pub result_name: String,
+    #[serde(default)]
+    pub result_name_quoted: bool,
     pub expression: String,
 }
 
@@ -163,6 +165,9 @@ pub fn analyze_editable_query_editability(sql: &str) -> QueryEditability {
         (raw_select_body, false)
     };
     let select_body = strip_sql_server_top_clause(select_body);
+    if contains_top_level_aggregate(select_body) {
+        return not_editable(QueryEditabilityReason::Aggregation);
+    }
 
     let group_index = find_top_level_keyword(&normalized, "GROUP", from_index + "FROM".len());
     let having_index = find_top_level_keyword(&normalized, "HAVING", from_index + "FROM".len());
@@ -179,7 +184,7 @@ pub fn analyze_editable_query_editability(sql: &str) -> QueryEditability {
     }
     let from_end = first_top_level_keyword_index(
         &normalized,
-        &["WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"],
+        &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"],
         from_body_start,
     )
     .unwrap_or(normalized.len());
@@ -296,13 +301,18 @@ fn parse_select_column(column: &str, sources: &[FromSource]) -> Option<EditableQ
         None
     };
     let source_key = qualifier.as_deref().and_then(|qualifier| source_key_for_qualifier(sources, qualifier));
+    let (result_name, result_name_quoted) = match alias {
+        Some(alias) => (alias.value, alias.quoted),
+        None => (source_name.clone(), source_name_part.quoted),
+    };
     Some(EditableQueryColumn {
-        source_name: Some(source_name.clone()),
+        source_name: Some(source_name),
         source_name_quoted: source_name_part.quoted,
         source_qualifier: qualifier,
         source_key,
         star: false,
-        result_name: alias.unwrap_or(source_name),
+        result_name,
+        result_name_quoted,
         expression: column[..source.end].trim().to_string(),
     })
 }
@@ -329,6 +339,7 @@ fn parse_star_select_column(column: &str, sources: &[FromSource]) -> Option<Edit
             source_key,
             star: true,
             result_name: "*".to_string(),
+            result_name_quoted: false,
             expression: trimmed.to_string(),
         });
     }
@@ -349,6 +360,7 @@ fn parse_star_select_column(column: &str, sources: &[FromSource]) -> Option<Edit
         source_key,
         star: true,
         result_name: "*".to_string(),
+        result_name_quoted: false,
         expression: trimmed.to_string(),
     })
 }
@@ -356,8 +368,11 @@ fn parse_star_select_column(column: &str, sources: &[FromSource]) -> Option<Edit
 fn parse_computed_select_column(column: &str) -> Option<EditableQueryColumn> {
     let alias = parse_expression_alias(column).or_else(|| {
         let expression = column.trim();
-        looks_like_computed_expression(expression)
-            .then(|| ExpressionAlias { expression: expression.to_string(), result_name: expression.to_string() })
+        looks_like_computed_expression(expression).then(|| ExpressionAlias {
+            expression: expression.to_string(),
+            result_name: expression.to_string(),
+            result_name_quoted: false,
+        })
     })?;
     Some(EditableQueryColumn {
         source_name: None,
@@ -366,6 +381,7 @@ fn parse_computed_select_column(column: &str) -> Option<EditableQueryColumn> {
         source_key: None,
         star: false,
         result_name: alias.result_name,
+        result_name_quoted: alias.result_name_quoted,
         expression: alias.expression,
     })
 }
@@ -374,6 +390,7 @@ fn parse_computed_select_column(column: &str) -> Option<EditableQueryColumn> {
 struct ExpressionAlias {
     expression: String,
     result_name: String,
+    result_name_quoted: bool,
 }
 
 fn parse_expression_alias(column: &str) -> Option<ExpressionAlias> {
@@ -400,7 +417,7 @@ fn parse_expression_alias(column: &str) -> Option<ExpressionAlias> {
         if expression.is_empty() {
             return None;
         }
-        return Some(ExpressionAlias { expression, result_name: alias.value });
+        return Some(ExpressionAlias { expression, result_name: alias.value, result_name_quoted: alias.quoted });
     }
 
     if let Some(index) = last_top_level_whitespace_start(trimmed_end) {
@@ -413,7 +430,11 @@ fn parse_expression_alias(column: &str) -> Option<ExpressionAlias> {
                 && (alias.quoted || !is_reserved_implicit_alias(&alias.value))
                 && looks_like_computed_expression(expression)
             {
-                return Some(ExpressionAlias { expression: expression.to_string(), result_name: alias.value });
+                return Some(ExpressionAlias {
+                    expression: expression.to_string(),
+                    result_name: alias.value,
+                    result_name_quoted: alias.quoted,
+                });
             }
         }
     }
@@ -564,7 +585,7 @@ fn is_reserved_implicit_alias(alias: &str) -> bool {
     )
 }
 
-fn parse_column_alias(rest: &str) -> Option<Option<String>> {
+fn parse_column_alias(rest: &str) -> Option<Option<Identifier>> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return Some(None);
@@ -574,7 +595,7 @@ fn parse_column_alias(rest: &str) -> Option<Option<String>> {
     if alias.end != alias_text.len() {
         return None;
     }
-    Some(Some(alias.value))
+    Some(Some(alias))
 }
 
 fn read_select_alias(text: &str) -> Option<Identifier> {
@@ -958,32 +979,141 @@ fn skip_whitespace(text: &str, pos: usize) -> usize {
     current
 }
 
+fn contains_top_level_aggregate(expression: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut cleaned = String::new();
+    let mut depth = 0i32;
+    let mut subquery_depth: Option<i32> = None;
+    let mut chars = expression.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if let Some(close) = quote {
+            if ch == close {
+                if close == '\'' && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                    continue;
+                }
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' | '[' => {
+                quote = Some(if ch == '[' { ']' } else { ch });
+                cleaned.push(' ');
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if subquery_depth.is_some_and(|query_depth| depth < query_depth) {
+                    subquery_depth = None;
+                }
+            }
+            _ => {}
+        }
+        if subquery_depth.is_some() {
+            continue;
+        }
+        if depth > 0
+            && (ch == 'S' || ch == 's')
+            && starts_with_keyword(&expression[index..], "SELECT")
+            && !previous_char(expression, index).is_some_and(is_identifier_char)
+        {
+            subquery_depth = Some(depth);
+            cleaned.push(' ');
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    const AGGREGATE_FUNCTIONS: &[&str] = &[
+        "COUNT",
+        "SUM",
+        "AVG",
+        "MIN",
+        "MAX",
+        "EVERY",
+        "ANY",
+        "SOME",
+        "STDDEV",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "VARIANCE",
+        "VAR_POP",
+        "VAR_SAMP",
+        "GROUP_CONCAT",
+        "STRING_AGG",
+        "LISTAGG",
+        "ARRAY_AGG",
+        "JSON_ARRAYAGG",
+        "JSON_OBJECTAGG",
+        "XMLAGG",
+        "APPROX_COUNT_DISTINCT",
+    ];
+    let upper = cleaned.to_ascii_uppercase();
+    for agg in AGGREGATE_FUNCTIONS {
+        let mut search_from = 0;
+        while let Some(pos) = upper[search_from..].find(agg) {
+            let idx = search_from + pos;
+            search_from = idx + agg.len();
+            let before = previous_char(&upper, idx);
+            if before.is_some_and(is_identifier_char) {
+                continue;
+            }
+            let tail = skip_whitespace(&upper, idx + agg.len());
+            if upper[tail..].starts_with('(') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn strip_sql_comments(sql: &str) -> String {
     let mut result = String::new();
+    let mut quote: Option<char> = None;
     let mut chars = sql.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '-' && chars.peek() == Some(&'-') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    result.push('\n');
-                    break;
+        if let Some(close) = quote {
+            result.push(ch);
+            if ch == close {
+                if close == '\'' && chars.peek() == Some(&'\'') {
+                    result.push(chars.next().unwrap());
+                    continue;
                 }
+                quote = None;
             }
             continue;
         }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            let mut previous = '\0';
-            for next in chars.by_ref() {
-                if previous == '*' && next == '/' {
-                    break;
-                }
-                previous = next;
+        match ch {
+            '\'' | '"' | '`' => {
+                quote = Some(ch);
+                result.push(ch);
             }
-            continue;
+            '[' => {
+                quote = Some(']');
+                result.push(ch);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        result.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = '\0';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            _ => result.push(ch),
         }
-        result.push(ch);
     }
     result
 }
@@ -995,9 +1125,14 @@ fn has_top_level_keyword(sql: &str, keywords: &[&str]) -> bool {
 fn has_top_level_semicolon(sql: &str) -> bool {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    for ch in sql.chars() {
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
         if let Some(close) = quote {
             if ch == close {
+                if close == '\'' && chars.peek() == Some(&'\'') {
+                    chars.next();
+                    continue;
+                }
                 quote = None;
             }
             continue;
@@ -1023,9 +1158,14 @@ fn find_top_level_keyword(sql: &str, keyword: &str, start: usize) -> Option<usiz
     let mut quote: Option<char> = None;
     let upper_keyword = keyword.to_ascii_uppercase();
 
-    for (index, ch) in sql.char_indices().filter(|(index, _)| *index >= start) {
+    let mut iter = sql.char_indices().filter(|(index, _)| *index >= start).peekable();
+    while let Some((index, ch)) = iter.next() {
         if let Some(close) = quote {
             if ch == close {
+                if close == '\'' && iter.peek().map(|(_, next_ch)| *next_ch) == Some('\'') {
+                    iter.next();
+                    continue;
+                }
                 quote = None;
             }
             continue;
@@ -1539,6 +1679,80 @@ mod tests {
     }
 
     #[test]
+    fn reports_aggregate_and_grouped_queries_per_issue_11672() {
+        let result = analyze_editable_query_editability("select count(*) from users");
+        assert!(!result.editable);
+        assert_eq!(result.reason, Some(QueryEditabilityReason::Aggregation));
+
+        let sql = "SELECT \n  R.P_ID, \n  R.SUBJECT, \n  COUNT(0) AS CNT_NUM\n  FROM COMMON.RECORD R\n WHERE R.CREATE_TIME >= SYSDATE - INTERVAL '1' DAY\n   AND R.SUBJECT = '邮件提醒'\n   AND R.P_ID = '123214512'\n GROUP BY R.P_ID, R.SUBJECT";
+        let result = analyze_editable_query_editability(sql);
+        assert!(!result.editable);
+        assert_eq!(result.reason, Some(QueryEditabilityReason::Aggregation));
+
+        let with_doubled_quote = "SELECT id, name FROM users WHERE name = 'don''t stop' GROUP BY id, name";
+        let result = analyze_editable_query_editability(with_doubled_quote);
+        assert!(!result.editable);
+        assert_eq!(result.reason, Some(QueryEditabilityReason::Aggregation));
+
+        let comment_in_string = "SELECT id, name FROM users WHERE name = 'hello -- world' AND active = 1";
+        let result = analyze_editable_query_editability(comment_in_string);
+        assert!(result.editable);
+    }
+
+    #[test]
+    fn keeps_scalar_subquery_aggregates_separate_from_outer_rows() {
+        for expression in [
+            "(SELECT COUNT(*) FROM orders)",
+            "(SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id)",
+            "COALESCE((SELECT SUM(amount) FROM orders o WHERE o.user_id = u.id), 0)",
+            "((SELECT COUNT(*) FROM orders))",
+            "(SELECT COUNT(*) FROM orders UNION SELECT COUNT(*) FROM archived_orders)",
+            "(SELECT MAX(amount) FROM orders WHERE amount > (SELECT AVG(amount) FROM orders))",
+            "CASE WHEN (SELECT COUNT(*) FROM orders) > 0 THEN 1 ELSE 0 END",
+            "(SELECT COUNT(*) FROM orders WHERE note = 'don''t stop')",
+        ] {
+            let result =
+                analyze_editable_query_editability(&format!("SELECT u.id, u.name, {expression} AS total FROM users u"));
+            assert!(result.editable, "{expression}: {:?}", result.reason);
+            let analysis = result.analysis.unwrap();
+            assert_eq!(analysis.table_name, "users");
+            assert_eq!(analysis.columns[0].source_name.as_deref(), Some("id"));
+            assert_eq!(analysis.columns[1].source_name.as_deref(), Some("name"));
+            assert!(analysis.columns[2].source_name.is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_outer_aggregates_inside_scalar_expressions() {
+        for expression in [
+            "COUNT(*)",
+            "COALESCE(SUM(amount), 0)",
+            "ABS(MAX(amount)) + 1",
+            "(SUM(amount))",
+            "COALESCE((SELECT COUNT(*) FROM orders), SUM(amount))",
+            "SUM((SELECT COUNT(*) FROM orders))",
+            "CASE WHEN amount > 0 THEN SUM(amount) ELSE 0 END",
+        ] {
+            let result = analyze_editable_query_editability(&format!("SELECT {expression} AS total FROM users"));
+            assert!(!result.editable, "{expression}");
+            assert_eq!(result.reason, Some(QueryEditabilityReason::Aggregation), "{expression}");
+        }
+        for sql in ["SELECT name FROM users GROUP BY name", "SELECT name FROM users HAVING COUNT(*) > 1"] {
+            let result = analyze_editable_query_editability(sql);
+            assert!(!result.editable, "{sql}");
+            assert_eq!(result.reason, Some(QueryEditabilityReason::Aggregation));
+        }
+        for sql in [
+            "SELECT DISTINCT id, name FROM users",
+            "SELECT id, name, 'COUNT(*)' AS note FROM users",
+            "SELECT id, \"COUNT\", name FROM users",
+            "SELECT id, name FROM users /* GROUP BY name */",
+        ] {
+            assert!(analyze_editable_query_editability(sql).editable, "{sql}");
+        }
+    }
+
+    #[test]
     fn keeps_single_table_expression_columns() {
         let result = analyze_editable_query_editability(
             "select iso3, year, country_name, ihli / gdp_pc as score from ihli_data",
@@ -1661,7 +1875,7 @@ mod tests {
                 result.analysis.unwrap().columns,
                 vec![
                     column(Some("id"), false, None, None, "id", "id"),
-                    column(Some("report_type"), false, None, None, result_name, "report_type"),
+                    quoted_result(column(Some("report_type"), false, None, None, result_name, "report_type")),
                 ],
                 "{sql}"
             );
@@ -1685,7 +1899,7 @@ mod tests {
             assert!(computed.editable, "{sql}");
             assert_eq!(
                 computed.analysis.unwrap().columns[1],
-                column(None, false, None, None, "固定值", "'constant'"),
+                quoted_result(column(None, false, None, None, "固定值", "'constant'")),
                 "{sql}"
             );
         }
@@ -1697,6 +1911,44 @@ mod tests {
         ] {
             assert!(analyze_editable_query_editability(sql).editable, "{sql}");
         }
+    }
+
+    #[test]
+    fn tracks_quoted_result_labels_separately_from_unquoted_projections() {
+        let mixed_star = analyze_editable_query_editability("select column1,table_name.* from table_name");
+        assert!(mixed_star.editable);
+        let mixed_analysis = mixed_star.analysis.unwrap();
+        assert_eq!(
+            mixed_analysis.columns,
+            vec![
+                column(Some("column1"), false, None, None, "column1", "column1"),
+                star_column(Some("table_name"), Some("table_name:0"), "table_name.*"),
+            ]
+        );
+        let serialized = serde_json::to_value(&mixed_analysis.columns[0]).unwrap();
+        assert_eq!(serialized["resultNameQuoted"], serde_json::json!(false));
+
+        let quoted = analyze_editable_query_editability(
+            r#"select "column1", column1 as c1, column1 as "c1", "column1" as c2, 1 + 1 as "total" from table_name"#,
+        );
+        assert!(quoted.editable);
+        let quoted_columns = quoted.analysis.unwrap().columns;
+        assert_eq!(
+            quoted_columns,
+            vec![
+                quoted_result(column(Some("column1"), true, None, None, "column1", r#""column1""#)),
+                column(Some("column1"), false, None, None, "c1", "column1"),
+                quoted_result(column(Some("column1"), false, None, None, "c1", "column1")),
+                column(Some("column1"), true, None, None, "c2", r#""column1""#),
+                quoted_result(column(None, false, None, None, "total", "1 + 1")),
+            ]
+        );
+        assert_eq!(serde_json::to_value(&quoted_columns[0]).unwrap()["resultNameQuoted"], serde_json::json!(true));
+        let same_name = analyze_editable_query_editability(r#"select "column1" as column1, t.* from t"#);
+        let columns = same_name.analysis.unwrap().columns;
+        assert!(columns[0].source_name_quoted);
+        assert_eq!(columns[0].source_name.as_deref(), Some(columns[0].result_name.as_str()));
+        assert_eq!(serde_json::to_value(&columns[0]).unwrap()["resultNameQuoted"], serde_json::json!(false));
     }
 
     #[test]
@@ -1721,8 +1973,14 @@ mod tests {
             source_key: source_key.map(str::to_string),
             star: false,
             result_name: result_name.to_string(),
+            result_name_quoted: source_name_quoted && source_name == Some(result_name),
             expression: expression.to_string(),
         }
+    }
+
+    fn quoted_result(mut column: EditableQueryColumn) -> EditableQueryColumn {
+        column.result_name_quoted = true;
+        column
     }
 
     fn star_column(source_qualifier: Option<&str>, source_key: Option<&str>, expression: &str) -> EditableQueryColumn {
@@ -1733,6 +1991,7 @@ mod tests {
             source_key: source_key.map(str::to_string),
             star: true,
             result_name: "*".to_string(),
+            result_name_quoted: false,
             expression: expression.to_string(),
         }
     }

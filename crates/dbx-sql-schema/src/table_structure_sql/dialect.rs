@@ -3,11 +3,13 @@ use crate::models::connection::DatabaseType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StructureDialect {
     Mysql,
+    Sundb,
     Doris,
     Postgres,
     Sqlite,
     DuckDb,
     SqlServer,
+    SapHana,
     Oracle,
     Dameng,
     // 神通 Oscar：Oracle 兼容方言，且支持 ALTER TABLE DROP/ADD PRIMARY KEY（与 Dameng 一致，
@@ -22,6 +24,7 @@ pub(super) enum StructureDialect {
     // 但使用 UBTREE 索引类型（而非 BTREE），不支持 INCLUDE/FILTER 等。
     // DROP INDEX 使用 PostgreSQL 风格（DROP INDEX name），而非 MySQL 的 DROP INDEX name ON table。
     GaussdbM,
+    Spark,
     Unsupported,
 }
 
@@ -97,25 +100,51 @@ pub(super) fn capabilities_for(
     driver_profile: Option<&str>,
 ) -> TableStructureCapabilities {
     let base = TableStructureCapabilities::default();
-    match database_type {
-        Some(
-            DatabaseType::Mysql
-            | DatabaseType::StarRocks
-            | DatabaseType::Goldendb
-            | DatabaseType::Sundb
-            | DatabaseType::Databend,
-        ) => TableStructureCapabilities {
+    if database_type == Some(DatabaseType::StarRocks)
+        || (database_type == Some(DatabaseType::Mysql)
+            && driver_profile.is_some_and(|p| p.eq_ignore_ascii_case("starrocks")))
+    {
+        return TableStructureCapabilities {
             dialect: StructureDialect::Mysql,
             add_column: true,
             drop_column: true,
             rename_column: true,
             alter_existing_column: true,
-            reorder_column: true,
+            comment: true,
+            ..base
+        };
+    }
+    match database_type {
+        Some(DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Goldendb | DatabaseType::Databend) => {
+            TableStructureCapabilities {
+                dialect: StructureDialect::Mysql,
+                add_column: true,
+                drop_column: true,
+                rename_column: true,
+                alter_existing_column: true,
+                reorder_column: true,
+                comment: true,
+                create_index: true,
+                drop_index: true,
+                rebuild_index: true,
+                index_type: true,
+                index_comment: true,
+                add_primary_key: true,
+                alter_primary_key: true,
+                foreign_key: true,
+                ..base
+            }
+        }
+        Some(DatabaseType::Sundb) => TableStructureCapabilities {
+            dialect: StructureDialect::Sundb,
+            add_column: true,
+            drop_column: true,
+            rename_column: true,
+            alter_existing_column: true,
             comment: true,
             create_index: true,
             drop_index: true,
             rebuild_index: true,
-            index_type: true,
             index_comment: true,
             add_primary_key: true,
             alter_primary_key: true,
@@ -128,26 +157,27 @@ pub(super) fn capabilities_for(
             drop_column: true,
             rename_column: true,
             alter_existing_column: true,
+            // Doris 2.x accepts `CREATE INDEX ... ON <table> (<column>)` and
+            // `DROP INDEX <name> ON <table>` for its own (non-unique) indexes;
+            // unique keys are a table-level concept and stay unsupported here.
+            create_index: true,
+            drop_index: true,
             comment: true,
             ..base
         },
-        // GBase 8s is Informix-compatible, unlike the rest of the `Gbase`
-        // family (GBase 8a and friends) which speak MySQL wire protocol and
-        // SQL dialect. `driver_profile` is the only signal that distinguishes
-        // them (see the same check in `table_export.rs` / `table_select.rs`).
-        Some(DatabaseType::Gbase) if driver_profile.is_some_and(|profile| profile.eq_ignore_ascii_case("gbase8s")) => {
-            TableStructureCapabilities {
-                dialect: StructureDialect::Informix,
-                add_column: true,
-                drop_column: true,
-                rename_column: true,
-                alter_existing_column: true,
-                create_index: true,
-                drop_index: true,
-                rebuild_index: true,
-                ..base
-            }
-        }
+        // GBase 8s is Informix-compatible, unlike GBase 8a (`Gbase`), which speaks
+        // the MySQL wire protocol and SQL dialect.
+        Some(DatabaseType::Gbase8s) => TableStructureCapabilities {
+            dialect: StructureDialect::Informix,
+            add_column: true,
+            drop_column: true,
+            rename_column: true,
+            alter_existing_column: true,
+            create_index: true,
+            drop_index: true,
+            rebuild_index: true,
+            ..base
+        },
         Some(DatabaseType::Gbase) => TableStructureCapabilities {
             dialect: StructureDialect::Mysql,
             add_column: true,
@@ -216,6 +246,7 @@ pub(super) fn capabilities_for(
             alter_primary_key: false,
             foreign_key: false,
         },
+        Some(DatabaseType::Cnosdb) => TableStructureCapabilities { dialect: StructureDialect::Postgres, ..base },
         Some(DatabaseType::Redshift | DatabaseType::Vertica) => TableStructureCapabilities {
             dialect: StructureDialect::Postgres,
             add_column: true,
@@ -260,6 +291,22 @@ pub(super) fn capabilities_for(
             index_include: true,
             index_filter: true,
             index_comment: true,
+            // T-SQL: `ALTER TABLE ... DROP CONSTRAINT <name>` for the persisted primary key and
+            // `ADD [CONSTRAINT name] PRIMARY KEY (...)` are supported; constraint names are read
+            // from the index metadata (issue #10758).
+            add_primary_key: true,
+            alter_primary_key: true,
+            foreign_key: true,
+            ..base
+        },
+        Some(DatabaseType::SapHana) => TableStructureCapabilities {
+            dialect: StructureDialect::SapHana,
+            add_column: true,
+            drop_column: true,
+            rename_column: true,
+            alter_existing_column: true,
+            comment: true,
+            add_primary_key: true,
             ..base
         },
         Some(DatabaseType::Dameng) => TableStructureCapabilities {
@@ -335,6 +382,7 @@ pub(super) fn capabilities_for(
                 drop_index: true,
                 rebuild_index: true,
                 index_type: true,
+                add_primary_key: matches!(database_type, Some(DatabaseType::OceanbaseOracle)),
                 ..base
             }
         }
@@ -378,6 +426,15 @@ pub(super) fn capabilities_for(
             ..base
         },
         // Inceptor accepts ADD COLUMNS and CHANGE, but not DROP COLUMN.
+        Some(DatabaseType::Spark) => TableStructureCapabilities {
+            dialect: StructureDialect::Spark,
+            add_column: true,
+            drop_column: true,
+            rename_column: true,
+            alter_existing_column: true,
+            comment: true,
+            ..base
+        },
         Some(DatabaseType::Transwarp) => TableStructureCapabilities {
             dialect: StructureDialect::Mysql,
             add_column: true,
@@ -408,11 +465,13 @@ pub(super) fn database_label(database_type: Option<DatabaseType>) -> String {
 pub(super) fn dialect_label(dialect: StructureDialect) -> String {
     match dialect {
         StructureDialect::Mysql => "mysql",
+        StructureDialect::Sundb => "sundb",
         StructureDialect::Doris => "doris",
         StructureDialect::Postgres => "postgres",
         StructureDialect::Sqlite => "sqlite",
         StructureDialect::DuckDb => "duckdb",
         StructureDialect::SqlServer => "sqlserver",
+        StructureDialect::SapHana => "saphana",
         StructureDialect::Oracle => "oracle",
         StructureDialect::Dameng => "dameng",
         StructureDialect::Oscar => "oscar",
@@ -422,6 +481,7 @@ pub(super) fn dialect_label(dialect: StructureDialect) -> String {
         StructureDialect::Informix => "informix",
         StructureDialect::GaussdbM => "gaussdb-m",
         StructureDialect::Questdb => "questdb",
+        StructureDialect::Spark => "spark",
         StructureDialect::Unsupported => "this database",
     }
     .to_string()
@@ -430,11 +490,13 @@ pub(super) fn dialect_label(dialect: StructureDialect) -> String {
 pub(super) fn database_type_for_dialect(dialect: StructureDialect) -> Option<DatabaseType> {
     match dialect {
         StructureDialect::Mysql => Some(DatabaseType::Mysql),
+        StructureDialect::Sundb => Some(DatabaseType::Sundb),
         StructureDialect::Doris => Some(DatabaseType::Doris),
         StructureDialect::Postgres => Some(DatabaseType::Postgres),
         StructureDialect::Sqlite => Some(DatabaseType::Sqlite),
         StructureDialect::DuckDb => Some(DatabaseType::DuckDb),
         StructureDialect::SqlServer => Some(DatabaseType::SqlServer),
+        StructureDialect::SapHana => Some(DatabaseType::SapHana),
         StructureDialect::Oracle => Some(DatabaseType::Oracle),
         StructureDialect::Dameng => Some(DatabaseType::Dameng),
         StructureDialect::Oscar => Some(DatabaseType::Oscar),
@@ -444,6 +506,29 @@ pub(super) fn database_type_for_dialect(dialect: StructureDialect) -> Option<Dat
         StructureDialect::Informix => Some(DatabaseType::Informix),
         StructureDialect::Questdb => Some(DatabaseType::Questdb),
         StructureDialect::GaussdbM => Some(DatabaseType::Mysql),
+        StructureDialect::Spark => Some(DatabaseType::Spark),
         StructureDialect::Unsupported => None,
     }
+}
+
+/// Whether the dialect persists a user-supplied primary key constraint name.
+///
+/// MySQL-family engines accept `CONSTRAINT name PRIMARY KEY` and store the
+/// symbol as the primary key index name; PostgreSQL, SQL Server, Oracle, Dameng
+/// and Oscar store real named constraints. Dialects outside this set either
+/// ignore the symbol (SQLite) or have no named PK constraint concept, so the
+/// builder keeps the anonymous form instead of emitting a no-op name.
+pub(super) fn supports_named_primary_key(dialect: StructureDialect) -> bool {
+    matches!(
+        dialect,
+        StructureDialect::Mysql
+            | StructureDialect::Sundb
+            | StructureDialect::Doris
+            | StructureDialect::GaussdbM
+            | StructureDialect::Postgres
+            | StructureDialect::SqlServer
+            | StructureDialect::Oracle
+            | StructureDialect::Dameng
+            | StructureDialect::Oscar
+    )
 }

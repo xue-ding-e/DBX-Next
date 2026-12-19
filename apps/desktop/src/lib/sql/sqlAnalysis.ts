@@ -1,5 +1,7 @@
 import type { DatabaseType } from "@/types/database";
 import { DBX_ROWID_COLUMN } from "@/lib/table/tableEditing";
+import { sqlSemanticDialectFor } from "@/lib/sql/semantic/dialect";
+import { tokenizeSqlSemantic } from "@/lib/sql/semantic/tokens";
 
 // Binary column types that should not be edited inline
 export const BINARY_TYPES = new Set(["blob", "clob", "bytea", "varbinary", "binary", "image", "longblob", "mediumblob", "tinyblob", "blob sub_type 2004", "blob sub_type 2005"]);
@@ -42,6 +44,7 @@ export interface EditableQueryColumn {
   sourceKey?: string;
   star?: boolean;
   resultName: string;
+  resultNameQuoted?: boolean;
   expression: string;
 }
 
@@ -58,6 +61,8 @@ export interface EditableQuerySource {
 
 export const POSTGRES_FOLDED_IDENTIFIER_TYPES = new Set(["postgres", "redshift", "gaussdb", "highgo", "uxdb", "vastbase", "kwdb", "opengauss", "questdb"]);
 const ORACLE_FOLDED_IDENTIFIER_TYPES = new Set(["oracle", "dameng", "oceanbase-oracle"]);
+const UPPERCASE_FOLDED_IDENTIFIER_TYPES = new Set([...ORACLE_FOLDED_IDENTIFIER_TYPES, "saphana", "db2"]);
+const CASE_PRESERVING_FOLDED_IDENTIFIER_TYPES = new Set(["dameng", "highgo"]);
 
 /**
  * Fold a SQL source identifier the way the server resolved it when the
@@ -266,6 +271,7 @@ export function analyzeEditableQueryEditability(sql: string): QueryEditability {
   // so it cannot be mapped to base rows like an ordinary DISTINCT projection.
   if (distinct && /^ON\b/i.test(selectBodyWithoutDistinct)) return { editable: false, reason: "aggregation" };
   const selectBody = stripSqlServerTopClause(selectBodyWithoutDistinct);
+  if (containsTopLevelAggregate(selectBody)) return { editable: false, reason: "aggregation" };
 
   const groupIndex = findTopLevelKeyword(normalized, "GROUP", fromIndex + 4);
   const havingIndex = findTopLevelKeyword(normalized, "HAVING", fromIndex + 4);
@@ -275,7 +281,7 @@ export function analyzeEditableQueryEditability(sql: string): QueryEditability {
   // Row-locking FOR clauses change concurrency behavior, not the base-row
   // mapping. Output/read-only FOR modes must stay non-editable.
   if (forIndex >= 0 && !/^FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b/i.test(normalized.slice(forIndex))) return { editable: false, reason: "complex-source" };
-  const fromEnd = firstTopLevelKeywordIndex(normalized, ["WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"], fromIndex + 4);
+  const fromEnd = firstTopLevelKeywordIndex(normalized, ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"], fromIndex + 4);
   const fromBody = normalized.slice(fromIndex + 4, fromEnd < 0 ? normalized.length : fromEnd).trim();
   if (isExternalFromSource(fromBody)) return { editable: false, reason: "external-source" };
   const sources = parseFromSources(fromBody);
@@ -466,14 +472,17 @@ function parseSelectColumn(col: string, sources?: EditableQuerySource[]): Editab
   const alias = parseColumnAlias(source.rest);
   if (alias === null) return parseComputedSelectColumn(col);
   const sourceName = source.parts[source.parts.length - 1];
+  const sourceNameQuoted = source.quoted[source.quoted.length - 1];
   const qualifier = source.parts.length >= 2 ? source.parts[source.parts.length - 2] : undefined;
   const sourceKey = qualifier ? sourceKeyForQualifier(sources, qualifier) : undefined;
+  const resultNameQuoted = alias ? alias.quoted : sourceNameQuoted;
   return {
     sourceName,
-    sourceNameQuoted: source.quoted[source.quoted.length - 1],
+    sourceNameQuoted,
     ...(qualifier ? { sourceQualifier: qualifier } : {}),
     ...(sourceKey ? { sourceKey } : {}),
-    resultName: alias ?? sourceName,
+    resultName: alias ? alias.value : sourceName,
+    ...(resultNameQuoted || (sourceNameQuoted && alias) ? { resultNameQuoted } : {}),
     expression: col.slice(0, source.end).trim(),
   };
 }
@@ -511,22 +520,23 @@ function parseStarSelectColumn(col: string, sources?: EditableQuerySource[]): Ed
 
 function parseComputedSelectColumn(col: string): EditableQueryColumn | null {
   const expression = col.trim();
-  const alias = parseExpressionAlias(col) ?? (looksLikeComputedExpression(expression) ? { expression, resultName: expression } : null);
+  const alias = parseExpressionAlias(col) ?? (looksLikeComputedExpression(expression) ? { expression, resultName: expression, resultNameQuoted: false } : null);
   if (!alias) return null;
   return {
     sourceName: undefined,
     sourceNameQuoted: false,
     resultName: alias.resultName,
+    ...(alias.resultNameQuoted ? { resultNameQuoted: true } : {}),
     expression: alias.expression,
   };
 }
 
-function parseExpressionAlias(col: string): { expression: string; resultName: string } | null {
+function parseExpressionAlias(col: string): { expression: string; resultName: string; resultNameQuoted: boolean } | null {
   const asMatch = col.match(/\bAS\s+((?:"[^"]+")|(?:`[^`]+`)|(?:\[[^\]]+\])|(?:'(?:''|[^'])*')|(?:[\p{ID_Start}_][\p{ID_Continue}$]*))\s*$/iu);
   if (asMatch?.index !== undefined) {
     const alias = readSelectAlias(asMatch[1]!);
     const expression = col.slice(0, asMatch.index).trim();
-    if (alias && alias.end === asMatch[1]!.length && expression) return { expression, resultName: alias.value };
+    if (alias && alias.end === asMatch[1]!.length && expression) return { expression, resultName: alias.value, resultNameQuoted: alias.quoted };
   }
 
   const trimmed = col.trimEnd();
@@ -538,7 +548,7 @@ function parseExpressionAlias(col: string): { expression: string; resultName: st
     // `a + b` has no alias: the prefix `a +` is incomplete, so the whole
     // projection keeps the server's expression label.
     if (alias && alias.end === aliasText.length && (alias.quoted || !isReservedImplicitAlias(alias.value)) && looksLikeComputedExpression(expression)) {
-      return { expression, resultName: alias.value };
+      return { expression, resultName: alias.value, resultNameQuoted: alias.quoted };
     }
   }
   return null;
@@ -599,18 +609,20 @@ function hasBalancedExpressionDelimiters(expression: string): boolean {
   return depth === 0 && quote === null;
 }
 
-function isReservedImplicitAlias(alias: string): boolean {
-  return new Set(["ALL", "AND", "AS", "ASC", "BETWEEN", "CASE", "COLLATE", "DESC", "DISTINCT", "ELSE", "END", "FALSE", "FROM", "IN", "IS", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET", "OR", "ORDER", "THEN", "TRUE", "WHEN", "WHERE", "XOR"]).has(alias.toUpperCase());
+const reservedImplicitAliases = new Set(["ALL", "AND", "AS", "ASC", "BETWEEN", "CASE", "COLLATE", "DESC", "DISTINCT", "ELSE", "END", "FALSE", "FROM", "IN", "IS", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET", "OR", "ORDER", "THEN", "TRUE", "WHEN", "WHERE", "XOR"]);
+
+export function isReservedImplicitAlias(alias: string): boolean {
+  return reservedImplicitAliases.has(alias.toUpperCase());
 }
 
-function parseColumnAlias(rest: string): string | undefined | null {
+function parseColumnAlias(rest: string): { value: string; quoted: boolean } | undefined | null {
   const trimmed = rest.trim();
   if (!trimmed) return undefined;
   const asMatch = trimmed.match(/^AS\s+/i);
   const aliasText = asMatch ? trimmed.slice(asMatch[0].length).trim() : trimmed;
   const alias = readSelectAlias(aliasText);
   if (!alias || alias.end !== aliasText.length) return null;
-  return alias.value;
+  return { value: alias.value, quoted: alias.quoted };
 }
 
 function readSelectAlias(text: string): { value: string; quoted: boolean; end: number } | null {
@@ -640,6 +652,96 @@ function isSelectStar(body: string, alias: string | undefined): boolean {
   return new RegExp(`^${escapeRegExp(alias)}\\s*\\.\\s*\\*$`, "i").test(trimmed);
 }
 
+/**
+ * Rewrite simple derived tables — `(SELECT * FROM t ...) alias` — into their
+ * base table (`t alias`) so display-only source resolution (result-column
+ * comments, type labels) can trace columns through derived tables. Only an
+ * identity `SELECT *` projection over a single plain table source is rewritten;
+ * anything else stays untouched. The result must never feed editability or
+ * write paths. Returns the original string when nothing was rewritten.
+ */
+export function flattenSimpleDerivedTablesForDisplay(sql: string): string {
+  const normalized = stripSqlComments(sql)
+    .replace(/;+\s*$/, "")
+    .trim();
+  if (!normalized || /^\s*WITH\b/i.test(normalized) || !/^SELECT\b/i.test(normalized)) return sql;
+  if (hasTopLevelKeyword(normalized, ["UNION", "INTERSECT", "EXCEPT", "MINUS"])) return sql;
+  const fromIndex = findTopLevelKeyword(normalized, "FROM", 0);
+  if (fromIndex < 0) return sql;
+  const fromEnd = firstTopLevelKeywordIndex(normalized, ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"], fromIndex + 4);
+  const fromBody = normalized.slice(fromIndex + 4, fromEnd < 0 ? normalized.length : fromEnd);
+  const flattened = flattenDerivedGroupsInFromBody(fromBody);
+  if (flattened === fromBody) return sql;
+  return normalized.slice(0, fromIndex + 4) + flattened + (fromEnd < 0 ? "" : normalized.slice(fromEnd));
+}
+
+function flattenDerivedGroupsInFromBody(fromBody: string): string {
+  const tokens = tokenizeSqlSemantic(fromBody);
+  const closeOf = new Map<number, number>();
+  const openStack: number[] = [];
+  tokens.forEach((token, index) => {
+    if (token.kind !== "punctuation") return;
+    if (token.text === "(") openStack.push(index);
+    else if (token.text === ")" && openStack.length > 0) closeOf.set(openStack.pop()!, index);
+  });
+  let out = "";
+  let copiedTo = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const closeIndex = closeOf.get(i);
+    if (closeIndex === undefined) continue;
+    const openToken = tokens[i]!;
+    const closeToken = tokens[closeIndex]!;
+    // A derived table only sits at a source position: start of the FROM body,
+    // after a comma-join, or right after a JOIN keyword.
+    let prev = i - 1;
+    while (prev >= 0 && tokens[prev]!.kind === "comment") prev--;
+    const prevToken = prev >= 0 ? tokens[prev]! : undefined;
+    const atSourcePosition = !prevToken || (prevToken.kind === "punctuation" && prevToken.text === ",") || (prevToken.kind === "word" && prevToken.normalized === "join");
+    i = closeIndex;
+    if (!atSourcePosition) continue;
+    const aliasPos = skipWhitespace(fromBody, closeToken.span.end);
+    const aliasIdent = startsWithKeyword(fromBody, aliasPos, "AS") ? readIdentifier(fromBody, aliasPos + 2) : tableSourceTerminatorAt(fromBody, aliasPos) ? undefined : readIdentifier(fromBody, aliasPos);
+    const replacement = flattenDerivedTableSource(fromBody.slice(openToken.span.end, closeToken.span.start), aliasIdent ? fromBody.slice(aliasPos, aliasIdent.end) : undefined);
+    if (!replacement) continue;
+    out += fromBody.slice(copiedTo, openToken.span.start) + replacement;
+    copiedTo = aliasIdent ? aliasIdent.end : closeToken.span.end;
+  }
+  return copiedTo === 0 ? fromBody : out + fromBody.slice(copiedTo);
+}
+
+function flattenDerivedTableSource(inner: string, outerAlias: string | undefined): string | undefined {
+  const normalizedInner = inner.trim();
+  if (!/^SELECT\b/i.test(normalizedInner)) return undefined;
+  const innerFromIndex = findTopLevelKeyword(normalizedInner, "FROM", 0);
+  if (innerFromIndex < 0) return undefined;
+  const projection = stripSqlServerTopClause(normalizedInner.slice("SELECT".length, innerFromIndex).trim());
+  if (projection !== "*") return undefined;
+  const innerBody = normalizedInner.slice(innerFromIndex + "FROM".length);
+  const innerFromEnd = firstTopLevelKeywordIndex(innerBody, ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"], 0);
+  const innerFromBody = innerBody.slice(0, innerFromEnd < 0 ? innerBody.length : innerFromEnd).trim();
+  if (isExternalFromSource(innerFromBody) || parseFromSources(innerFromBody).length !== 1) return undefined;
+  const table = parseQualifiedIdentifier(innerFromBody);
+  if (!table) return undefined;
+  const rawTable = innerFromBody.slice(skipWhitespace(innerFromBody, 0), table.end).trimEnd();
+  if (!rawTable) return undefined;
+  return outerAlias ? `${rawTable} ${outerAlias}` : rawTable;
+}
+
+export function hasUnparsedQuerySource(sql: string): boolean {
+  const normalized = stripSqlComments(sql).trim();
+  if (/^WITH\b/i.test(normalized) || hasTopLevelKeyword(normalized, ["UNION", "INTERSECT", "EXCEPT", "MINUS"])) return false;
+  const fromIndex = findTopLevelKeyword(normalized, "FROM", 0);
+  if (fromIndex < 0) return false;
+  const forIndex = findTopLevelKeyword(normalized, "FOR", fromIndex + 4);
+  const forLocksRows = forIndex >= 0 && /^FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b/i.test(normalized.slice(forIndex));
+  const fromEnd = firstTopLevelKeywordIndex(normalized, ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", ...(forLocksRows ? ["FOR"] : [])], fromIndex + 4);
+  const fromBody = normalized
+    .slice(fromIndex + 4, fromEnd < 0 ? normalized.length : fromEnd)
+    .replace(/;+\s*$/, "")
+    .trim();
+  return parseFromSources(fromBody).length === 0;
+}
+
 function parseFromSources(body: string): EditableQuerySource[] {
   if (!body) return [];
   const sources: EditableQuerySource[] = [];
@@ -660,7 +762,10 @@ function parseFromSources(body: string): EditableQuerySource[] {
       continue;
     }
     const joinIndex = findTopLevelKeyword(body, "JOIN", pos);
-    if (joinIndex < 0) break;
+    const joinPrefix = body.slice(pos, joinIndex < 0 ? body.length : joinIndex).trim();
+    const hasJoinCondition = startsWithKeyword(body, pos, "ON") || startsWithKeyword(body, pos, "USING");
+    if (joinIndex < 0) return hasJoinCondition ? sources : [];
+    if (!hasJoinCondition && !/^(?:(?:LEFT|RIGHT|INNER|FULL|CROSS|OUTER|NATURAL)\s*)*$/i.test(joinPrefix)) return [];
     const next = parseTableSourceAt(body, joinIndex + "JOIN".length, sources.length);
     if (!next) return [];
     sources.push(next.source);
@@ -692,6 +797,14 @@ function parseTableSourceAt(text: string, start: number, index: number): { sourc
     alias = aliasIdent.value;
     end = aliasIdent.end;
   }
+  tailPos = skipWhitespace(text, end);
+  if (startsWithKeyword(text, tailPos, "WITH")) {
+    const hintTokens = tokenizeSqlSemantic(text.slice(tailPos), "sqlserver");
+    if (hintTokens[1]?.text !== "(") return null;
+    const closingHint = hintTokens.find((token) => token.text === ")" && token.depth === 0);
+    if (!closingHint) return null;
+    end = tailPos + closingHint.span.end;
+  }
 
   const tableName = ident.parts[ident.parts.length - 1]!;
   const tableNameQuoted = ident.quoted[ident.quoted.length - 1];
@@ -721,7 +834,100 @@ function isExternalFromSource(body: string): boolean {
 function tableSourceTerminatorAt(text: string, pos: number): boolean {
   if (pos >= text.length) return true;
   if (text[pos] === ",") return true;
-  return ["ON", "USING", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "OUTER", "NATURAL"].some((keyword) => startsWithKeyword(text, pos, keyword));
+  return ["ON", "USING", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "OUTER", "NATURAL", "WITH"].some((keyword) => startsWithKeyword(text, pos, keyword));
+}
+
+/** Placeholder table names standing in for derived sources in the display rewrite. */
+const DISPLAY_DERIVED_TABLE_PREFIX = "__dbx_derived_";
+
+export interface QueryDisplayStructure {
+  analysis: EditableQueryInfo;
+  /** Placeholder table name → the derived source's output column labels, in ordinal order. */
+  derivedOutputColumns: Map<string, string[]>;
+}
+
+/**
+ * Display-only parse that additionally accepts derived tables the plain source
+ * parse rejects — `(SELECT a, b FROM t WHERE ... UNION ALL SELECT ...) D`.
+ * Each such source is rewritten to a placeholder table whose "columns" are the
+ * first SELECT's output labels, so result ordinals stay aligned while the
+ * derived columns resolve to no physical table and therefore show no comment.
+ * Unsupported shapes bail to null and callers keep today's behavior.
+ * Never feeds editability or write paths.
+ */
+export function analyzeQueryDisplayStructure(sql: string): QueryDisplayStructure | null {
+  const normalized = stripSqlComments(sql)
+    .replace(/;+\s*$/, "")
+    .trim();
+  if (!normalized || /^\s*WITH\b/i.test(normalized) || !/^SELECT\b/i.test(normalized)) return null;
+  if (hasTopLevelKeyword(normalized, ["UNION", "INTERSECT", "EXCEPT", "MINUS"])) return null;
+  if (hasTopLevelSemicolon(normalized)) return null;
+
+  const fromIndex = findTopLevelKeyword(normalized, "FROM", 0);
+  if (fromIndex < 0) return null;
+  const fromEnd = firstTopLevelKeywordIndex(normalized, ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"], fromIndex + "FROM".length);
+  const fromBody = normalized.slice(fromIndex + "FROM".length, fromEnd < 0 ? normalized.length : fromEnd);
+  const derivedOutputColumns = new Map<string, string[]>();
+  const rewrittenFromBody = rewriteDerivedSourcesForDisplay(fromBody, derivedOutputColumns);
+  if (!rewrittenFromBody) return null;
+  const rewrittenSql = normalized.slice(0, fromIndex + "FROM".length) + rewrittenFromBody + (fromEnd < 0 ? "" : normalized.slice(fromEnd));
+  const analysis = analyzeSelectStructureForDisplay(rewrittenSql);
+  if (!analysis) return null;
+  return { analysis, derivedOutputColumns };
+}
+
+/**
+ * Replace each derived table at a FROM source position with a placeholder
+ * table, recording the output column labels its first SELECT produces.
+ */
+function rewriteDerivedSourcesForDisplay(fromBody: string, derivedOutputColumns: Map<string, string[]>): string | null {
+  const tokens = tokenizeSqlSemantic(fromBody);
+  const closeOf = new Map<number, number>();
+  const openStack: number[] = [];
+  tokens.forEach((token, index) => {
+    if (token.kind !== "punctuation") return;
+    if (token.text === "(") openStack.push(index);
+    else if (token.text === ")" && openStack.length > 0) closeOf.set(openStack.pop()!, index);
+  });
+  let out = "";
+  let copiedTo = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const closeIndex = closeOf.get(i);
+    if (closeIndex === undefined) continue;
+    // A derived table only sits at a source position: start of the FROM body,
+    // after a comma-join, or right after a JOIN keyword.
+    let prev = i - 1;
+    while (prev >= 0 && tokens[prev]!.kind === "comment") prev--;
+    const prevToken = prev >= 0 ? tokens[prev]! : undefined;
+    const atSourcePosition = !prevToken || (prevToken.kind === "punctuation" && prevToken.text === ",") || (prevToken.kind === "word" && prevToken.normalized === "join");
+    if (!atSourcePosition) continue;
+    const openToken = tokens[i]!;
+    const closeToken = tokens[closeIndex]!;
+    i = closeIndex;
+    const outputColumns = parseDerivedOutputColumns(fromBody.slice(openToken.span.end, closeToken.span.start));
+    if (!outputColumns) return null;
+    const placeholder = `${DISPLAY_DERIVED_TABLE_PREFIX}${derivedOutputColumns.size}__`;
+    derivedOutputColumns.set(placeholder, outputColumns);
+    out += fromBody.slice(copiedTo, openToken.span.start) + placeholder;
+    copiedTo = closeToken.span.end;
+  }
+  return copiedTo === 0 ? fromBody : out + fromBody.slice(copiedTo);
+}
+
+/** Output labels of a derived table, taken from its first set-operation branch. */
+function parseDerivedOutputColumns(inner: string): string[] | null {
+  const normalized = inner.trim();
+  if (!/^SELECT\b/i.test(normalized)) return null;
+  const setIndex = firstTopLevelKeywordIndex(normalized, ["UNION", "INTERSECT", "EXCEPT", "MINUS"], 0);
+  const branch = setIndex < 0 ? normalized : normalized.slice(0, setIndex);
+  const fromIndex = findTopLevelKeyword(branch, "FROM", 0);
+  if (fromIndex < 0) return null;
+  const projection = stripSqlServerTopClause(branch.slice("SELECT".length, fromIndex).trim());
+  if (!projection || /^DISTINCT\b/i.test(projection)) return null;
+  const columns = parseSelectColumns(projection);
+  // A star branch has no static column count; bail rather than shift ordinals.
+  if (!columns.length || columns.some((column) => column.star)) return null;
+  return columns.map((column) => column.resultName);
 }
 
 function startsWithKeyword(text: string, pos: number, keyword: string): boolean {
@@ -799,21 +1005,128 @@ function skipWhitespace(text: string, pos: number): number {
   return pos;
 }
 
-function stripSqlComments(sql: string): string {
-  return sql.replace(/--.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+const AGGREGATE_FUNCTION_PATTERN = /\b(?:COUNT|SUM|AVG|MIN|MAX|EVERY|ANY|SOME|STDDEV(?:_POP|_SAMP)?|VAR(?:IANCE|_POP|_SAMP)?|GROUP_CONCAT|STRING_AGG|LISTAGG|ARRAY_AGG|JSON_ARRAYAGG|JSON_OBJECTAGG|XMLAGG|APPROX_COUNT_DISTINCT)\s*\(/i;
+
+function containsTopLevelAggregate(expression: string): boolean {
+  let quote: string | null = null;
+  let cleaned = "";
+  let depth = 0;
+  let subqueryDepth: number | undefined;
+  for (let i = 0; i < expression.length; i++) {
+    const ch = expression[i]!;
+    if (quote) {
+      if (ch === quote) {
+        if (quote === "'" && expression[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        quote = null;
+      } else if (quote === "]" && ch === "]") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      cleaned += " ";
+      continue;
+    }
+    if (ch === "[") {
+      quote = "]";
+      cleaned += " ";
+      continue;
+    }
+    if (ch === "(") depth++;
+    if (ch === ")") {
+      depth--;
+      if (subqueryDepth !== undefined && depth < subqueryDepth) subqueryDepth = undefined;
+    }
+    if (subqueryDepth !== undefined) continue;
+    if (depth > 0 && (ch === "S" || ch === "s") && expression.slice(i, i + 6).toUpperCase() === "SELECT" && !isIdentifierChar(expression[i - 1] ?? "") && !isIdentifierChar(expression[i + 6] ?? "")) {
+      subqueryDepth = depth;
+      cleaned += " ";
+      continue;
+    }
+    cleaned += ch;
+  }
+  return AGGREGATE_FUNCTION_PATTERN.test(cleaned);
 }
 
-function hasTopLevelKeyword(sql: string, keywords: string[]): boolean {
-  return keywords.some((keyword) => findTopLevelKeyword(sql, keyword, 0) >= 0);
+function stripSqlComments(sql: string): string {
+  let result = "";
+  let quote: string | null = null;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    if (quote) {
+      result += ch;
+      if (ch === quote) {
+        if (quote === "'" && sql[i + 1] === "'") {
+          result += sql[i + 1]!;
+          i += 2;
+          continue;
+        }
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      quote = "]";
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") {
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        i++;
+      }
+      if (i < sql.length) i += 2;
+      continue;
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+
+export function hasTopLevelKeyword(sql: string, keywords: string[], databaseType?: DatabaseType): boolean {
+  const dialect = sqlSemanticDialectFor({ databaseType });
+  const mysqlFamily = dialect.id === "mysql" || dialect.id === "doris";
+  const tokens = tokenizeSqlSemantic(sql, dialect.id, { mysqlDashCommentRequiresWhitespace: mysqlFamily, mysqlBackslashEscape: mysqlFamily });
+  const normalizedKeywords = new Set(keywords.map((keyword) => keyword.toLowerCase()));
+  return tokens.some((token) => token.kind === "word" && token.depth === 0 && normalizedKeywords.has(token.normalized));
 }
 
 function hasTopLevelSemicolon(sql: string): boolean {
   let depth = 0;
   let quote: string | null = null;
   for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i];
+    const ch = sql[i]!;
     if (quote) {
-      if (ch === quote || (quote === "]" && ch === "]")) quote = null;
+      if (ch === quote) {
+        if (quote === "'" && sql[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        quote = null;
+      } else if (quote === "]" && ch === "]") {
+        quote = null;
+      }
       continue;
     }
     if (ch === "'" || ch === '"' || ch === "`") {
@@ -847,9 +1160,17 @@ function findTopLevelKeyword(sql: string, keyword: string, start: number): numbe
   let quote: string | null = null;
   const upperKeyword = keyword.toUpperCase();
   for (let i = start; i < sql.length; i++) {
-    const ch = sql[i];
+    const ch = sql[i]!;
     if (quote) {
-      if (ch === quote || (quote === "]" && ch === "]")) quote = null;
+      if (ch === quote) {
+        if (quote === "'" && sql[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        quote = null;
+      } else if (quote === "]" && ch === "]") {
+        quote = null;
+      }
       continue;
     }
     if (ch === "'" || ch === '"' || ch === "`") {
@@ -870,7 +1191,7 @@ function findTopLevelKeyword(sql: string, keyword: string, start: number): numbe
     }
     if (depth !== 0) continue;
     if (sql.slice(i, i + keyword.length).toUpperCase() !== upperKeyword) continue;
-    const before = i === 0 ? "" : sql[i - 1];
+    const before = i === 0 ? "" : sql[i - 1]!;
     const after = sql[i + keyword.length] ?? "";
     if (!isIdentifierChar(before) && !isIdentifierChar(after)) return i;
   }
@@ -897,7 +1218,7 @@ export function allPrimaryKeysPresent(primaryKeys: string[], resultColumns: stri
       analysis.columns.flatMap((column) => {
         if (!column.sourceName) return [];
         if (sourceKey && column.sourceKey !== sourceKey) return [];
-        if (databaseType === "oracle" && !column.sourceNameQuoted && column.sourceName.toUpperCase() === "ROWID" && column.sourceKey === sourceKey) return [DBX_ROWID_COLUMN, column.sourceName];
+        if ((databaseType === "oracle" || databaseType === "oceanbase-oracle") && !column.sourceNameQuoted && column.sourceName.toUpperCase() === "ROWID" && column.sourceKey === sourceKey) return [DBX_ROWID_COLUMN, column.sourceName];
         return [column.sourceName];
       }),
     );
@@ -929,14 +1250,38 @@ function resultPrefixLengthForEditMatching(analysis: EditableQueryInfo, resultCo
   return end;
 }
 
-function matchResultPrefixByLabel(analysis: EditableQueryInfo, prefix: string[]): EditableQueryColumn[] | undefined {
+function isResultNameQuoted(column: EditableQueryColumn): boolean {
+  if (column.resultNameQuoted !== undefined) return column.resultNameQuoted;
+  return column.sourceNameQuoted === true && column.resultName === column.sourceName;
+}
+
+function foldedResultColumnName(column: EditableQueryColumn, databaseType?: DatabaseType | string): string {
+  if (!databaseType || isResultNameQuoted(column)) return column.resultName;
+  if (UPPERCASE_FOLDED_IDENTIFIER_TYPES.has(databaseType)) return column.resultName.toUpperCase();
+  if (POSTGRES_FOLDED_IDENTIFIER_TYPES.has(databaseType)) return column.resultName.toLowerCase();
+  return column.resultName;
+}
+
+function matchesExpectedResultLabel(column: EditableQueryColumn, resultColumn: string, databaseType?: DatabaseType | string): boolean {
+  if (foldedResultColumnName(column, databaseType) === resultColumn) return true;
+  if (!databaseType || isResultNameQuoted(column) || !CASE_PRESERVING_FOLDED_IDENTIFIER_TYPES.has(databaseType)) return false;
+  if (column.resultName === resultColumn) return true;
+  return !!column.sourceName && column.sourceName === resultColumn && column.resultName.toLowerCase() === column.sourceName.toLowerCase();
+}
+
+function isQuotedCaseMismatch(resultLabel: string, column: EditableQueryColumn): boolean {
+  return isResultNameQuoted(column) && column.resultName !== resultLabel && column.resultName.toLowerCase() === resultLabel.toLowerCase();
+}
+
+function matchResultPrefixByLabel(analysis: EditableQueryInfo, prefix: string[], databaseType?: DatabaseType | string): EditableQueryColumn[] | undefined {
   const matches: EditableQueryColumn[] = [];
   let searchFrom = 0;
+  const strictQuotedCase = !!databaseType && (UPPERCASE_FOLDED_IDENTIFIER_TYPES.has(databaseType) || POSTGRES_FOLDED_IDENTIFIER_TYPES.has(databaseType));
   for (const resultColumn of prefix) {
-    let matchIndex = analysis.columns.findIndex((column, index) => index >= searchFrom && column.resultName === resultColumn);
+    let matchIndex = analysis.columns.findIndex((column, index) => index >= searchFrom && matchesExpectedResultLabel(column, resultColumn, databaseType));
     if (matchIndex < 0) {
       const normalized = resultColumn.toLowerCase();
-      const caseOnlyMatches = analysis.columns.flatMap((column, index) => (index >= searchFrom && column.resultName.toLowerCase() === normalized ? [index] : []));
+      const caseOnlyMatches = analysis.columns.flatMap((column, index) => (index >= searchFrom && !(strictQuotedCase && isResultNameQuoted(column)) && column.resultName.toLowerCase() === normalized ? [index] : []));
       if (caseOnlyMatches.length === 1) matchIndex = caseOnlyMatches[0]!;
     }
     if (matchIndex < 0) return undefined;
@@ -959,10 +1304,11 @@ function padMatchedColumnsToResultLength(matches: Array<EditableQueryColumn | un
 function matchColumnsForResult(analysis: EditableQueryInfo, resultColumns: string[], databaseType?: DatabaseType | string): Array<EditableQueryColumn | undefined> | undefined {
   const prefixLength = resultPrefixLengthForEditMatching(analysis, resultColumns);
   const prefix = resultColumns.slice(0, prefixLength);
-  const labeled = matchResultPrefixByLabel(analysis, prefix);
+  const labeled = matchResultPrefixByLabel(analysis, prefix, databaseType);
   if (labeled) return padMatchedColumnsToResultLength(labeled, resultColumns.length);
 
   if (prefix.length !== analysis.columns.length || !isOracleFamilyDatabase(databaseType)) return undefined;
+  if (analysis.columns.some((column, index) => isQuotedCaseMismatch(prefix[index]!, column))) return undefined;
 
   const ordinal = analysis.columns.map((column, index) => (isRownumLabelSubstitution(prefix[index]!, column) ? undefined : column));
   return padMatchedColumnsToResultLength(ordinal, resultColumns.length);
@@ -981,7 +1327,7 @@ export function sourceColumnsForResult(analysis: EditableQueryInfo, resultColumn
   return matchedColumns.map((column) => {
     if (!column) return undefined;
     if (sourceKey && column.sourceKey !== sourceKey) return undefined;
-    if (databaseType === "oracle" && !column.sourceNameQuoted && column.sourceName?.toUpperCase() === "ROWID" && column.sourceKey === sourceKey) {
+    if ((databaseType === "oracle" || databaseType === "oceanbase-oracle") && !column.sourceNameQuoted && column.sourceName?.toUpperCase() === "ROWID" && column.sourceKey === sourceKey) {
       return primaryKeys?.length === 1 && primaryKeys[0] === DBX_ROWID_COLUMN ? DBX_ROWID_COLUMN : undefined;
     }
     return column.sourceName;

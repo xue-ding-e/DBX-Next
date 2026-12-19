@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    ObjectName, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
     TableWithJoins,
 };
 use sqlparser::dialect::{
@@ -29,6 +29,16 @@ static POSTGRES_DEFAULT_PRIVILEGES_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b").expect("valid PostgreSQL default privileges regex")
 });
 
+/// PostgreSQL's `DROP INDEX CONCURRENTLY [IF EXISTS] name`: sqlparser 0.62's generic
+/// `parse_drop` has no `CONCURRENTLY` slot for `INDEX`, so `CONCURRENTLY` is consumed
+/// as the index name and the trailing `IF EXISTS ...` starts a second statement whose
+/// parse fails at `IF` — a bogus syntax error for a statement PostgreSQL (and the
+/// PG-compatible engines DBX routes through the postgres dialect, e.g. Kingbase) runs
+/// fine (issue #14829).
+static POSTGRES_DROP_INDEX_CONCURRENTLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*DROP\s+INDEX\s+CONCURRENTLY\b").expect("valid PostgreSQL DROP INDEX CONCURRENTLY regex")
+});
+
 /// Oracle administrative DDL that sqlparser has no grammar for: Oracle and the
 /// Oracle-compatible engines (OceanBase Oracle mode, Dameng) accept these statements, but
 /// the analyzer routes them through sqlparser's generic dialect, which reports a bogus
@@ -45,11 +55,23 @@ pub struct SqlReferenceAnalysis {
     pub tables: Vec<SqlTableReference>,
     pub columns: Vec<SqlColumnReference>,
     pub scopes: Vec<SqlReferenceScope>,
+    /// SELECT projection columns that are neither aggregated nor listed in GROUP BY.
+    #[serde(default)]
+    pub group_by_violations: Vec<SqlGroupByViolation>,
+    /// Two-part qualifiers (`alias.column`) that name no table or alias visible
+    /// in the reference scope.
+    #[serde(default)]
+    pub unknown_qualifiers: Vec<SqlUnknownQualifier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlTableReference {
     pub name: String,
+    /// Database part of a three-part name such as SQL Server's `db.dbo.orders`.
+    /// Without it the editor looked the table up in the current database and
+    /// flagged cross-database references as unknown (#13947).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     pub schema: Option<String>,
     pub alias: Option<String>,
     pub span: SqlTextSpan,
@@ -65,11 +87,42 @@ pub struct SqlColumnReference {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlGroupByViolation {
+    pub span: SqlTextSpan,
+    pub column: String,
+    pub qualifier: Option<String>,
+}
+
+/// A two-part column qualifier that matches neither a table nor an alias
+/// visible in the statement, e.g. `b.id` when only `a` and `qb` are declared.
+/// The span covers the qualifier token itself (quotes included when the
+/// identifier is quoted), not the whole reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlUnknownQualifier {
+    pub qualifier: String,
+    pub span: SqlTextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlReferenceScope {
     pub id: usize,
     pub parent_id: Option<usize>,
 }
 
+/// A two-part qualified column reference (`alias.column`) captured for the
+/// unknown-qualifier check. Only the qualifier is kept: the column name and
+/// its own span are already recorded as a column reference.
+#[derive(Clone)]
+struct QualifiedColumnRef {
+    qualifier: String,
+    span: SqlTextSpan,
+    scope_id: usize,
+}
+
+/// 1-based line and column range in SQL text.
+/// Both `start_column` and `end_column` are 1-based and inclusive.
+/// For example, a 1-character token at line 1, column 5 has
+/// `start_line: 1, start_column: 5, end_line: 1, end_column: 5`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlTextSpan {
     pub start_line: usize,
@@ -80,13 +133,52 @@ pub struct SqlTextSpan {
 
 impl From<Span> for SqlTextSpan {
     fn from(span: Span) -> Self {
-        Self {
-            start_line: span.start.line as usize,
-            start_column: span.start.column as usize,
-            end_line: span.end.line as usize,
-            end_column: span.end.column as usize,
-        }
+        let start_line = span.start.line as usize;
+        let start_column = span.start.column as usize;
+        let end_line = span.end.line as usize;
+        // sqlparser's `Span.end.column` is 1-based exclusive. Convert to 1-based
+        // inclusive so that downstream consumers (both in Rust and TypeScript)
+        // receive precise token bounds that do not overshoot into trailing
+        // delimiters (e.g. commas or semicolons).
+        let end_column = if span.end.column > 0 {
+            if end_line == start_line && start_column > 0 {
+                (span.end.column as usize).saturating_sub(1).max(start_column)
+            } else {
+                (span.end.column as usize).saturating_sub(1)
+            }
+        } else {
+            0
+        };
+        Self { start_line, start_column, end_line, end_column }
     }
+}
+
+/// One SELECT projection item: the columns it references plus its output alias.
+/// Columns are flagged `aggregated` when they sit inside an aggregate call or a
+/// window function, which exempts them from the GROUP BY membership check.
+#[derive(Default)]
+struct ProjectionItemAcc {
+    alias: Option<String>,
+    columns: Vec<ProjectionColumnRef>,
+}
+
+#[derive(Clone)]
+struct ProjectionColumnRef {
+    name: String,
+    qualifier: Option<String>,
+    span: SqlTextSpan,
+    aggregated: bool,
+}
+
+/// GROUP BY context of the SELECT currently being analyzed. Plain identifier
+/// groups are recorded for membership matching; any other shape (ordinals,
+/// computed expressions, `GROUP BY ALL`, rollups) marks the whole statement
+/// unresolved so the conservative check skips it entirely.
+#[derive(Default)]
+struct GroupByContext {
+    bare: HashSet<String>,
+    qualified: HashSet<String>,
+    unresolved: bool,
 }
 
 #[derive(Default)]
@@ -97,27 +189,58 @@ struct Analyzer {
     scope_stack: Vec<usize>,
     cte_scope_stack: Vec<HashSet<String>>,
     next_scope_id: usize,
+    is_mysql: bool,
     is_sqlserver: bool,
     is_spark: bool,
+    group_by_violations: Vec<SqlGroupByViolation>,
+    /// Two-part column references, kept for the unknown-qualifier check.
+    qualified_columns: Vec<QualifiedColumnRef>,
+    /// Relation names of the current scope that are not physical tables: CTE
+    /// names and their aliases, derived-table aliases, the alias of a
+    /// parenthesized join. A qualifier may name any of them, so the
+    /// unknown-qualifier check resolves against them too.
+    relation_names: Vec<(usize, String)>,
+    /// Scopes holding a relation the analyzer cannot even name (table
+    /// functions, `UNNEST`, `PIVOT`, ...). A qualifier that does not resolve
+    /// there would be a guess, so the unknown-qualifier check skips those
+    /// scopes.
+    non_plain_scopes: HashSet<usize>,
+    projection_items: Vec<ProjectionItemAcc>,
+    current_projection_item: Option<ProjectionItemAcc>,
+    aggregate_depth: usize,
+    window_depth: usize,
+    group_by: Option<GroupByContext>,
 }
 
 pub fn analyze_sql_references(sql: &str, dialect: Option<&str>) -> Result<SqlReferenceAnalysis, String> {
     let normalized_dialect = normalize_dialect(dialect);
-    if normalized_dialect == "duckdb" && starts_with_duckdb_parser_gap_sql(sql) {
-        return Ok(SqlReferenceAnalysis { tables: vec![], columns: vec![], scopes: vec![] });
+    if normalized_dialect.id == "duckdb" && starts_with_duckdb_parser_gap_sql(sql) {
+        return Ok(SqlReferenceAnalysis {
+            tables: vec![],
+            columns: vec![],
+            scopes: vec![],
+            group_by_violations: vec![],
+            unknown_qualifiers: vec![],
+        });
     }
-    if normalized_dialect == "postgres" && starts_with_postgres_parser_gap_sql(sql) {
-        return Ok(SqlReferenceAnalysis { tables: vec![], columns: vec![], scopes: vec![] });
+    if normalized_dialect.id == "postgres" && starts_with_postgres_parser_gap_sql(sql) {
+        return Ok(SqlReferenceAnalysis {
+            tables: vec![],
+            columns: vec![],
+            scopes: vec![],
+            group_by_violations: vec![],
+            unknown_qualifiers: vec![],
+        });
     }
-    let parser_sql = if normalized_dialect == "clickhouse" {
+    let parser_sql = if normalized_dialect.id == "clickhouse" {
         normalize_clickhouse_join_order_for_parser(sql)
     } else {
         sql.to_string()
     };
 
-    let parsed_statements = match normalized_dialect.as_str() {
+    let parsed_statements = match normalized_dialect.id {
         "postgres" => Parser::parse_sql(&PostgreSqlDialect {}, &parser_sql),
-        "mysql" => Parser::parse_sql(&MySqlDialect {}, &parser_sql),
+        "mysql" => parse_mysql(&parser_sql),
         "sqlite" => Parser::parse_sql(&SQLiteDialect {}, &parser_sql),
         "sqlserver" => parse_sqlserver(&parser_sql),
         "clickhouse" => Parser::parse_sql(&ClickHouseDialect {}, &parser_sql),
@@ -127,32 +250,332 @@ pub fn analyze_sql_references(sql: &str, dialect: Option<&str>) -> Result<SqlRef
     };
     let statements = match parsed_statements {
         Ok(statements) => {
-            if normalized_dialect == "postgres" && postgres_create_procedure_is_missing_body(&parser_sql) {
+            if normalized_dialect.id == "postgres" && postgres_create_procedure_is_missing_body(&parser_sql) {
                 return Err("Expected: procedure body after AS, found: EOF".to_string());
             }
             statements
         }
         Err(error)
-            if normalized_dialect == "postgres" && is_postgres_create_procedure_parser_gap(&parser_sql, &error) =>
+            if normalized_dialect.id == "postgres" && is_postgres_create_procedure_parser_gap(&parser_sql, &error) =>
         {
-            return Ok(SqlReferenceAnalysis { tables: vec![], columns: vec![], scopes: vec![] });
+            return Ok(SqlReferenceAnalysis {
+                tables: vec![],
+                columns: vec![],
+                scopes: vec![],
+                group_by_violations: vec![],
+                unknown_qualifiers: vec![],
+            });
         }
-        Err(error) => match oracle_admin_ddl_gap_statements(dialect, &parser_sql) {
+        Err(error) => match oracle_ddl_gap_statements(normalized_dialect.id, &parser_sql) {
             Some(statements) => statements,
             None => return Err(error.to_string()),
         },
     };
 
     let mut analyzer = Analyzer {
-        is_sqlserver: normalized_dialect == "sqlserver",
-        is_spark: normalized_dialect == "spark",
+        is_mysql: normalized_dialect.id == "mysql",
+        is_sqlserver: normalized_dialect.id == "sqlserver",
+        is_spark: normalized_dialect.id == "spark",
         ..Analyzer::default()
     };
     for statement in statements {
         analyzer.visit_statement(&statement);
     }
 
-    Ok(SqlReferenceAnalysis { tables: analyzer.tables, columns: analyzer.columns, scopes: analyzer.scopes })
+    // Oracle-family dialects may resolve a qualifier as a schema name, so the
+    // check only runs where the FROM scope is authoritative.
+    let unknown_qualifiers =
+        if normalized_dialect.scopes_qualifiers { analyzer.unknown_qualifiers() } else { Vec::new() };
+    let mut analysis = SqlReferenceAnalysis {
+        tables: analyzer.tables,
+        columns: analyzer.columns,
+        scopes: analyzer.scopes,
+        group_by_violations: analyzer.group_by_violations,
+        unknown_qualifiers,
+    };
+    // Engines that do not enforce strict GROUP BY semantics (MySQL, SQLite,
+    // DuckDB, ClickHouse, Spark) accept ungrouped projection columns — MySQL
+    // enforces ONLY_FULL_GROUP_BY by default since 5.7 but the frontend has no
+    // access to the connection's sql_mode, so skipping is the conservative
+    // choice — flagging them there would be noise.
+    if matches!(normalized_dialect.id, "mysql" | "sqlite" | "duckdb" | "clickhouse" | "spark") {
+        analysis.group_by_violations.clear();
+    }
+    Ok(analysis)
+}
+
+/// Recover MySQL syntax gaps after normal parsing fails. Keep original token
+/// spans so diagnostics still point into the user's unchanged SQL.
+fn parse_mysql(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let dialect = MySqlDialect {};
+    match Parser::parse_sql(&dialect, sql) {
+        Ok(statements) => Ok(statements),
+        Err(original_error) => {
+            let tokens = Tokenizer::new(&dialect, sql).tokenize_with_location()?;
+            let mut remaining = Vec::with_capacity(tokens.len());
+            let mut start = 0;
+            let mut changed = false;
+            for end in 0..=tokens.len() {
+                if end < tokens.len() && !matches!(tokens[end].token, Token::SemiColon | Token::EOF) {
+                    continue;
+                }
+                let statement = &tokens[start..end];
+                if let Some(stripped) = strip_mysql_table_comment_if_parseable(statement) {
+                    remaining.extend(stripped);
+                    changed = true;
+                } else if is_mysql_table_comment(statement) {
+                    changed = true;
+                } else if let Some(comma) = mysql_update_table_list_separator(statement) {
+                    remaining.extend_from_slice(&statement[..comma]);
+                    // The parser's UPDATE ... FROM ... SET grammar can validate a
+                    // comma-separated table list. This token is for diagnostics only.
+                    remaining.push(TokenWithSpan::new(Token::make_keyword("FROM"), statement[comma].span));
+                    remaining.extend_from_slice(&statement[comma + 1..]);
+                    changed = true;
+                } else {
+                    remaining.extend_from_slice(statement);
+                }
+                if end < tokens.len() {
+                    remaining.push(tokens[end].clone());
+                }
+                start = end + 1;
+            }
+            if !changed {
+                return Err(original_error);
+            }
+            Parser::new(&dialect).with_tokens_with_locations(remaining).parse_statements()
+        }
+    }
+}
+
+fn mysql_update_table_list_separator(tokens: &[TokenWithSpan]) -> Option<usize> {
+    let first = next_significant_token_index(tokens, 0)?;
+    if !matches!(unquoted_token_keyword(&tokens[first]), Some(Keyword::UPDATE | Keyword::WITH)) {
+        return None;
+    }
+
+    let mut parser = Parser::new(&MySqlDialect {}).with_tokens_with_locations(tokens.to_vec());
+    if parser.parse_keyword(Keyword::WITH) {
+        let _ = parser.parse_keyword(Keyword::RECURSIVE);
+        parser.parse_comma_separated(Parser::parse_cte).ok()?;
+    }
+    if !parser.parse_keyword(Keyword::UPDATE) {
+        return None;
+    }
+    parser.parse_table_and_joins().ok()?;
+    let separator = parser.peek_token_ref();
+    if separator.token != Token::Comma {
+        return None;
+    }
+    let comma_index = tokens.iter().position(|token| token.span == separator.span)?;
+    // Only a real table-list separator is rewritten. A stray comma before SET,
+    // FROM or WHERE stays a syntax error instead of becoming a valid statement.
+    let next = next_significant_token_index(tokens, comma_index + 1)?;
+    if matches!(
+        unquoted_token_keyword(&tokens[next]),
+        Some(
+            Keyword::SET
+                | Keyword::FROM
+                | Keyword::WHERE
+                | Keyword::JOIN
+                | Keyword::INNER
+                | Keyword::LEFT
+                | Keyword::RIGHT
+                | Keyword::CROSS
+                | Keyword::STRAIGHT_JOIN
+        )
+    ) || tokens[next].token == Token::Comma
+    {
+        return None;
+    }
+    Some(comma_index)
+}
+
+fn strip_mysql_table_comment_if_parseable(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let dialect = MySqlDialect {};
+    let alter_index = next_significant_token_index(tokens, 0)?;
+    if unquoted_token_keyword(&tokens[alter_index]) != Some(Keyword::ALTER) {
+        return None;
+    }
+    let table_index = next_significant_token_index(tokens, alter_index + 1)?;
+    if unquoted_token_keyword(&tokens[table_index]) != Some(Keyword::TABLE) {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    for index in table_index + 1..tokens.len() {
+        match tokens[index].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && unquoted_token_keyword(&tokens[index]) == Some(Keyword::COMMENT) => {
+                let mut value_index = next_significant_token_index(tokens, index + 1)?;
+                if matches!(tokens[value_index].token, Token::Eq) {
+                    value_index = next_significant_token_index(tokens, value_index + 1)?;
+                }
+                if !matches!(tokens[value_index].token, Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)) {
+                    continue;
+                }
+
+                if mysql_alter_table_options_are_valid(tokens) {
+                    return Some(Vec::new());
+                }
+
+                let next_index = next_significant_token_index(tokens, value_index + 1);
+                if next_index.is_some_and(|index| !matches!(tokens[index].token, Token::Comma)) {
+                    continue;
+                }
+
+                let previous_index =
+                    (0..index).rev().find(|index| !matches!(tokens[*index].token, Token::Whitespace(_)));
+                let (range_start, range_end) =
+                    if previous_index.is_some_and(|index| matches!(tokens[index].token, Token::Comma)) {
+                        (previous_index.expect("checked above"), value_index)
+                    } else if next_index.is_some() {
+                        (index, next_index.expect("checked above"))
+                    } else {
+                        (index, value_index)
+                    };
+
+                let mut stripped = tokens.to_vec();
+                stripped.drain(range_start..=range_end);
+                if Parser::new(&dialect).with_tokens_with_locations(stripped.clone()).parse_statements().is_ok() {
+                    return Some(stripped);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn mysql_alter_table_options_are_valid(tokens: &[TokenWithSpan]) -> bool {
+    let dialect = MySqlDialect {};
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens.to_vec());
+    if !parser.parse_keywords(&[Keyword::ALTER, Keyword::TABLE]) {
+        return false;
+    }
+    if parser.parse_object_name(false).is_err() {
+        return false;
+    }
+    let option_start = parser.peek_token_ref().span;
+    let Some(mut index) = tokens.iter().position(|token| token.span == option_start) else {
+        return false;
+    };
+    let mut saw_comment = false;
+    let mut saw_option = false;
+
+    while let Some(current) = next_significant_token_index(tokens, index) {
+        let keyword = unquoted_token_keyword(&tokens[current]);
+        if keyword == Some(Keyword::COMMENT) {
+            if saw_comment {
+                return false;
+            }
+            saw_comment = true;
+        }
+        if matches!(tokens[current].token, Token::Comma) {
+            if !saw_option {
+                return false;
+            }
+            let Some(next) = next_significant_token_index(tokens, current + 1) else {
+                return false;
+            };
+            if matches!(tokens[next].token, Token::Comma) {
+                return false;
+            }
+            index = next;
+            continue;
+        }
+
+        let Some(next_index) = mysql_table_option_value_start(tokens, current, keyword) else {
+            return false;
+        };
+        saw_option = true;
+        index = next_index + 1;
+    }
+
+    saw_option && saw_comment
+}
+
+fn mysql_table_option_value_start(
+    tokens: &[TokenWithSpan],
+    key_index: usize,
+    keyword: Option<Keyword>,
+) -> Option<usize> {
+    let mut value_index = key_index + 1;
+    match keyword {
+        Some(Keyword::DEFAULT) => {
+            let modifier = next_significant_token_index(tokens, value_index)?;
+            if !matches!(unquoted_token_keyword(&tokens[modifier]), Some(Keyword::CHARSET | Keyword::CHARACTER)) {
+                return None;
+            }
+            value_index = modifier + 1;
+            if unquoted_token_keyword(&tokens[modifier]) == Some(Keyword::CHARACTER) {
+                let set_index = next_significant_token_index(tokens, value_index)?;
+                if unquoted_token_keyword(&tokens[set_index]) != Some(Keyword::SET) {
+                    return None;
+                }
+                value_index = set_index + 1;
+            }
+        }
+        Some(Keyword::CHARACTER) => {
+            let set_index = next_significant_token_index(tokens, value_index)?;
+            if unquoted_token_keyword(&tokens[set_index]) != Some(Keyword::SET) {
+                return None;
+            }
+            value_index = set_index + 1;
+        }
+        Some(
+            Keyword::AUTO_INCREMENT
+            | Keyword::CHARSET
+            | Keyword::COLLATE
+            | Keyword::COMMENT
+            | Keyword::COMPRESSION
+            | Keyword::CONNECTION
+            | Keyword::ENGINE
+            | Keyword::ENCRYPTION
+            | Keyword::INSERT_METHOD
+            | Keyword::KEY_BLOCK_SIZE
+            | Keyword::MAX_ROWS
+            | Keyword::MIN_ROWS
+            | Keyword::PACK_KEYS
+            | Keyword::PASSWORD
+            | Keyword::ROW_FORMAT
+            | Keyword::STATS_AUTO_RECALC
+            | Keyword::STATS_PERSISTENT
+            | Keyword::STATS_SAMPLE_PAGES
+            | Keyword::TABLESPACE,
+        ) => {}
+        _ => return None,
+    }
+
+    let separator = next_significant_token_index(tokens, value_index)?;
+    let value_index = if matches!(tokens[separator].token, Token::Eq) {
+        next_significant_token_index(tokens, separator + 1)?
+    } else {
+        separator
+    };
+    matches!(
+        tokens[value_index].token,
+        Token::Word(_) | Token::Number(_, _) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)
+    )
+    .then_some(value_index)
+}
+
+fn is_mysql_table_comment(tokens: &[TokenWithSpan]) -> bool {
+    let dialect = MySqlDialect {};
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens.to_vec());
+    if !parser.parse_keywords(&[Keyword::ALTER, Keyword::TABLE]) {
+        return false;
+    }
+    let Ok(name) = parser.parse_object_name(false) else { return false };
+    if name.0.len() > 2 || !parser.parse_keyword(Keyword::COMMENT) {
+        return false;
+    }
+    let _ = parser.consume_token(&Token::Eq);
+    if !matches!(parser.next_token().token, Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)) {
+        return false;
+    }
+    matches!(parser.next_token().token, Token::EOF)
 }
 
 fn parse_sqlserver(sql: &str) -> Result<Vec<Statement>, ParserError> {
@@ -810,55 +1233,49 @@ fn starts_with_duckdb_parser_gap_sql(sql: &str) -> bool {
         && starts_with_executable_sql_keyword(sql, &["FROM", "SUMMARIZE", "SUMMARISE", "PIVOT", "UNPIVOT"])
 }
 
-/// Oracle-compatible dialects whose statements the analyzer parses with sqlparser's
-/// generic dialect. Oracle connections report the PL/SQL formatter id (`oracle`) as
-/// their analysis dialect, and Dameng follows the same Oracle-compatible grammar.
-fn is_oracle_compatible_analysis_dialect(dialect: Option<&str>) -> bool {
-    let Some(name) = dialect else {
+/// Generic ALTER TABLE expects an identifier directly after ADD. Reuse the
+/// column-list grammar for Oracle's ADD (...) and require the whole clause to parse.
+fn is_oracle_add_columns(sql: &str) -> bool {
+    if !starts_with_executable_sql_keyword(sql, &["ALTER"]) {
         return false;
-    };
-    let name = name.trim().to_ascii_lowercase();
-    matches!(name.as_str(), "oracle" | "dameng")
+    }
+    let dialect = GenericDialect {};
+    let Ok(mut parser) = Parser::new(&dialect).try_with_sql(sql) else { return false };
+    if !parser.parse_keywords(&[Keyword::ALTER, Keyword::TABLE])
+        || parser.parse_object_name(false).is_err()
+        || !parser.parse_keyword(Keyword::ADD)
+    {
+        return false;
+    }
+    let Ok((columns, constraints)) = parser.parse_columns() else { return false };
+    !columns.is_empty() && constraints.is_empty() && matches!(parser.next_token().token, Token::EOF)
 }
 
-/// Re-parses `sql` with every Oracle administrative DDL statement blanked out, so the
-/// statements around it keep their diagnostics instead of the whole script failing on a
-/// false syntax error. Returns `None` when nothing matched or when the rest of the script
-/// still does not parse, in which case the caller keeps the original parser error.
-fn oracle_admin_ddl_gap_statements(dialect: Option<&str>, sql: &str) -> Option<Vec<Statement>> {
-    if !is_oracle_compatible_analysis_dialect(dialect) {
+/// Mask only recognized Oracle DDL gaps, leaving the surrounding statements for
+/// reference analysis. Preserve character positions even for non-ASCII identifiers.
+fn oracle_ddl_gap_statements(dialect: &str, sql: &str) -> Option<Vec<Statement>> {
+    if !matches!(dialect, "oracle" | "dameng") {
         return None;
     }
-    let mut masked: Option<String> = None;
+    let mut masked = String::new();
+    let mut start = 0;
     for range in statement_ranges_for_database(sql, DatabaseType::Oracle) {
-        if !ORACLE_ADMIN_DDL_RE.is_match(&range.text) {
+        if !ORACLE_ADMIN_DDL_RE.is_match(&range.text) && !is_oracle_add_columns(&range.text) {
             continue;
         }
-        let target = masked.get_or_insert_with(|| sql.to_string());
-        let blanked = blank_out_statement_text(target.get(range.start..range.end)?);
-        target.replace_range(range.start..range.end, &blanked);
+        masked.push_str(&sql[start..range.start]);
+        masked.extend(range.text.chars().map(|ch| if matches!(ch, '\n' | '\r') { ch } else { ' ' }));
+        start = range.end;
     }
-    Parser::parse_sql(&GenericDialect {}, masked.as_deref()?).ok()
-}
-
-/// Replaces every character of a statement with a space while keeping line breaks and the
-/// original byte length, so token positions of the statements that follow stay exact.
-fn blank_out_statement_text(statement: &str) -> String {
-    let mut blanked = String::with_capacity(statement.len());
-    for character in statement.chars() {
-        if character == '\n' || character == '\r' {
-            blanked.push(character);
-        } else {
-            for _ in 0..character.len_utf8() {
-                blanked.push(' ');
-            }
-        }
+    if start == 0 {
+        return None;
     }
-    blanked
+    masked.push_str(&sql[start..]);
+    Parser::parse_sql(&GenericDialect {}, &masked).ok()
 }
 
 fn starts_with_postgres_parser_gap_sql(sql: &str) -> bool {
-    POSTGRES_DEFAULT_PRIVILEGES_RE.is_match(sql)
+    POSTGRES_DEFAULT_PRIVILEGES_RE.is_match(sql) || POSTGRES_DROP_INDEX_CONCURRENTLY_RE.is_match(sql)
 }
 
 struct PostgresCreateProcedureLayout {
@@ -1063,18 +1480,53 @@ fn normalize_clickhouse_join_order_for_parser(sql: &str) -> String {
         .into_owned()
 }
 
-fn normalize_dialect(dialect: Option<&str>) -> String {
-    match dialect.unwrap_or("generic").to_ascii_lowercase().as_str() {
+/// A dialect the analyzer knows by name, plus whether its FROM scope is
+/// authoritative for a two-part qualifier (`alias.column`).
+///
+/// Oracle-family dialects resolve a qualifier as a schema name
+/// (`SELECT emp.no FROM dual`), so the qualifier is legitimately absent from
+/// the scope there and the unknown-alias check must not run. Every dialect the
+/// analyzer only knows generically is treated the same way — it may well be an
+/// Oracle-compatible engine.
+///
+/// Both properties live together on purpose: adding a dialect to
+/// `normalize_dialect` forces a decision here instead of silently leaving the
+/// check off for it.
+pub(crate) struct NormalizedDialect {
+    pub(crate) id: &'static str,
+    scopes_qualifiers: bool,
+}
+
+impl NormalizedDialect {
+    /// The FROM scope owns the qualifier: `alias.column` has to resolve to a
+    /// table or an alias of the statement's scope.
+    const fn scoped(id: &'static str) -> Self {
+        Self { id, scopes_qualifiers: true }
+    }
+
+    /// The qualifier may name something outside the scope (a schema), so the
+    /// unknown-alias check does not apply.
+    const fn opaque(id: &'static str) -> Self {
+        Self { id, scopes_qualifiers: false }
+    }
+}
+
+pub(crate) fn normalize_dialect(dialect: Option<&str>) -> NormalizedDialect {
+    match dialect.unwrap_or("generic").trim().to_ascii_lowercase().as_str() {
+        "oracle" | "oceanbase-oracle" => NormalizedDialect::opaque("oracle"),
+        "dameng" => NormalizedDialect::opaque("dameng"),
         "postgres" | "postgresql" | "redshift" | "opengauss" | "gaussdb" | "highgo" | "uxdb" | "questdb" => {
-            "postgres".to_string()
+            NormalizedDialect::scoped("postgres")
         }
-        "mysql" | "mariadb" | "doris" | "starrocks" | "manticoresearch" | "oceanbase" => "mysql".to_string(),
-        "sqlite" => "sqlite".to_string(),
-        "sqlserver" | "mssql" => "sqlserver".to_string(),
-        "clickhouse" => "clickhouse".to_string(),
-        "duckdb" => "duckdb".to_string(),
-        "spark" | "sparksql" => "spark".to_string(),
-        _ => "generic".to_string(),
+        "mysql" | "mariadb" | "doris" | "starrocks" | "manticoresearch" | "oceanbase" => {
+            NormalizedDialect::scoped("mysql")
+        }
+        "sqlite" => NormalizedDialect::scoped("sqlite"),
+        "sqlserver" | "mssql" => NormalizedDialect::scoped("sqlserver"),
+        "clickhouse" => NormalizedDialect::scoped("clickhouse"),
+        "duckdb" => NormalizedDialect::scoped("duckdb"),
+        "spark" | "sparksql" => NormalizedDialect::scoped("spark"),
+        _ => NormalizedDialect::opaque("generic"),
     }
 }
 
@@ -1183,15 +1635,24 @@ impl Analyzer {
     }
 
     fn visit_select(&mut self, select: &Select) {
+        // Nested selects (subqueries, derived tables, CTE bodies) run their own
+        // projection/group-by collection; save the outer context so their columns
+        // and violations never mix with this statement's.
+        let outer_projection_items = std::mem::take(&mut self.projection_items);
+        let outer_projection_item = self.current_projection_item.take();
+        let outer_group_by = self.group_by.take();
+
         for table in &select.from {
             self.visit_table_with_joins(table);
         }
 
         for item in &select.projection {
             match item {
-                SelectItem::UnnamedExpr(expr)
-                | SelectItem::ExprWithAlias { expr, .. }
-                | SelectItem::ExprWithAliases { expr, .. } => self.visit_expr(expr),
+                SelectItem::UnnamedExpr(expr) => self.visit_projection_item(expr, None),
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    self.visit_projection_item(expr, Some(alias.value.clone()))
+                }
+                SelectItem::ExprWithAliases { expr, .. } => self.visit_projection_item(expr, None),
                 _ => {}
             }
         }
@@ -1202,11 +1663,31 @@ impl Analyzer {
         if let Some(expr) = &select.selection {
             self.visit_expr(expr);
         }
+        let mut group_by_context = GroupByContext::default();
         if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
             for expr in exprs {
+                match plain_identifier_parts(expr) {
+                    Some((qualifier, name)) => {
+                        if let Some(qualifier) = qualifier {
+                            group_by_context.qualified.insert(format!(
+                                "{}.{}",
+                                qualifier.to_ascii_lowercase(),
+                                name.to_ascii_lowercase()
+                            ));
+                        } else {
+                            group_by_context.bare.insert(name.to_ascii_lowercase());
+                        }
+                    }
+                    None => group_by_context.unresolved = true,
+                }
                 self.visit_expr(expr);
             }
+        } else if matches!(select.group_by, GroupByExpr::All(_)) {
+            // GROUP BY ALL / rollup-style grouping has no explicit membership to match.
+            group_by_context.unresolved = true;
         }
+        self.group_by = Some(group_by_context);
+
         for expr in &select.cluster_by {
             self.visit_expr(expr);
         }
@@ -1222,6 +1703,97 @@ impl Analyzer {
         if let Some(expr) = &select.qualify {
             self.visit_expr(expr);
         }
+
+        self.finish_group_by_check();
+        self.projection_items = outer_projection_items;
+        self.current_projection_item = outer_projection_item;
+        self.group_by = outer_group_by;
+    }
+
+    fn visit_projection_item(&mut self, expr: &Expr, alias: Option<String>) {
+        self.current_projection_item = Some(ProjectionItemAcc { alias, ..ProjectionItemAcc::default() });
+        self.visit_expr(expr);
+        if let Some(item) = self.current_projection_item.take() {
+            self.projection_items.push(item);
+        }
+    }
+
+    /// Flag SELECT projection columns that are neither aggregated nor part of the
+    /// statement's GROUP BY. Conservative by design: unresolved GROUP BY shapes
+    /// skip the check entirely, alias-based coverage covers `GROUP BY <alias>`.
+    fn finish_group_by_check(&mut self) {
+        let Some(context) = self.group_by.as_ref() else {
+            return;
+        };
+        if context.unresolved || (context.bare.is_empty() && context.qualified.is_empty()) {
+            return;
+        }
+        // Columns of projection items whose alias is what GROUP BY references
+        // (`SELECT a AS x ... GROUP BY x`) count as grouped for identical column
+        // names elsewhere in the projection.
+        let mut alias_grouped_columns: HashSet<String> = HashSet::new();
+        for item in &self.projection_items {
+            let Some(alias) = item.alias.as_ref() else { continue };
+            if !context.bare.contains(&alias.to_ascii_lowercase()) {
+                continue;
+            }
+            for column in &item.columns {
+                alias_grouped_columns.insert(column.name.to_ascii_lowercase());
+            }
+        }
+        // Qualifier asymmetry: `u.name` in the projection and `users.name` in
+        // GROUP BY refer to the same table when one side is the other's alias,
+        // so normalize every qualifier to the underlying table name before
+        // comparing.
+        let qualifier_table_names: HashMap<String, String> = self
+            .tables
+            .iter()
+            .filter_map(|table| {
+                table.alias.as_ref().map(|alias| (alias.to_ascii_lowercase(), table.name.to_ascii_lowercase()))
+            })
+            .collect();
+        let normalize_qualifier = |qualifier: &str| -> String {
+            qualifier_table_names
+                .get(&qualifier.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| qualifier.to_ascii_lowercase())
+        };
+        let grouped_qualified: HashSet<String> = context
+            .qualified
+            .iter()
+            .map(|entry| match entry.split_once('.') {
+                Some((qualifier, name)) => format!("{}.{}", normalize_qualifier(qualifier), name),
+                None => entry.clone(),
+            })
+            .collect();
+        let mut violations: Vec<SqlGroupByViolation> = Vec::new();
+        for item in &self.projection_items {
+            let item_alias_grouped =
+                item.alias.as_ref().map(|alias| context.bare.contains(&alias.to_ascii_lowercase())).unwrap_or(false);
+            for column in &item.columns {
+                if column.aggregated || item_alias_grouped {
+                    continue;
+                }
+                let name = column.name.to_ascii_lowercase();
+                if context.bare.contains(&name) {
+                    continue;
+                }
+                if let Some(qualifier) = &column.qualifier {
+                    if grouped_qualified.contains(&format!("{}.{}", normalize_qualifier(qualifier), name)) {
+                        continue;
+                    }
+                }
+                if alias_grouped_columns.contains(&name) {
+                    continue;
+                }
+                violations.push(SqlGroupByViolation {
+                    span: column.span,
+                    column: column.name.clone(),
+                    qualifier: column.qualifier.clone(),
+                });
+            }
+        }
+        self.group_by_violations.extend(violations);
     }
 
     fn visit_table_with_joins(&mut self, table: &TableWithJoins) {
@@ -1276,29 +1848,66 @@ impl Analyzer {
             TableFactor::Table { name, alias, args, .. } => {
                 // Qualified names remain physical objects even when their final component matches a visible CTE.
                 if args.is_none() && !self.is_visible_cte(name) {
-                    if let Some(table) = table_reference_from_name(
+                    match table_reference_from_name(
                         name,
                         alias.as_ref().map(|a| a.name.value.clone()),
                         self.current_scope_id(),
                     ) {
-                        self.tables.push(table);
+                        Some(table) => self.tables.push(table),
+                        // Not a plain object name, so it cannot become a table
+                        // reference. Its alias is still a name a qualifier may
+                        // use; without one the scope stays unexplained.
+                        None => {
+                            if !self.record_alias(alias.as_ref()) {
+                                self.mark_scope_non_plain();
+                            }
+                        }
                     }
+                } else if args.is_none() {
+                    // A CTE reference. `is_visible_cte` only accepts a
+                    // single-part identifier, so the CTE name is always
+                    // readable here; the alias, when present, is the other
+                    // name a qualifier may use.
+                    match object_name_last_ident(name) {
+                        Some(ident) => {
+                            self.record_relation_name(ident);
+                        }
+                        None => self.mark_scope_non_plain(),
+                    }
+                    self.record_alias(alias.as_ref());
+                } else {
+                    // A table-valued function. Its relation name is engine
+                    // specific, so the scope stays unexplained for now.
+                    self.mark_scope_non_plain();
                 }
             }
-            TableFactor::Derived { subquery, .. } => self.visit_child_query(subquery),
-            TableFactor::NestedJoin { table_with_joins, .. } => self.visit_table_with_joins(table_with_joins),
-            TableFactor::TableFunction { expr, .. } => self.visit_expr(expr),
+            TableFactor::Derived { subquery, alias, .. } => {
+                self.record_alias(alias.as_ref());
+                self.visit_child_query(subquery);
+            }
+            TableFactor::NestedJoin { table_with_joins, alias, .. } => {
+                // The parenthesized join may carry its own alias; the aliases
+                // inside it are recorded by the recursion below.
+                self.record_alias(alias.as_ref());
+                self.visit_table_with_joins(table_with_joins);
+            }
+            TableFactor::TableFunction { expr, .. } => {
+                self.mark_scope_non_plain();
+                self.visit_expr(expr);
+            }
             TableFactor::Function { args, .. } => {
+                self.mark_scope_non_plain();
                 for arg in args {
                     self.visit_function_arg(arg);
                 }
             }
             TableFactor::UNNEST { array_exprs, .. } => {
+                self.mark_scope_non_plain();
                 for expr in array_exprs {
                     self.visit_expr(expr);
                 }
             }
-            _ => {}
+            _ => self.mark_scope_non_plain(),
         }
     }
 
@@ -1310,6 +1919,11 @@ impl Analyzer {
                     let column = idents.last().expect("checked length");
                     let qualifier = idents.get(idents.len() - 2).map(|ident| ident.value.clone());
                     self.push_column(qualifier, column);
+                    // Only a two-part reference can name a table alias; longer
+                    // chains are qualified object names (`db.schema.table.col`).
+                    if idents.len() == 2 {
+                        self.record_qualified_column(&idents[0]);
+                    }
                 }
             }
             Expr::CompoundFieldAccess { root, .. } | Expr::JsonAccess { value: root, .. } => self.visit_expr(root),
@@ -1370,6 +1984,18 @@ impl Analyzer {
                 self.visit_expr(r#in);
             }
             Expr::Function(function) => {
+                // Columns wrapped in an aggregate call or a window function are
+                // exempt from the GROUP BY membership check.
+                let function_name =
+                    object_name_last_ident(&function.name).map(|ident| ident.value.to_ascii_lowercase());
+                let is_aggregate = function_name.as_deref().map(is_aggregate_function_name).unwrap_or(false);
+                let has_window = function.over.is_some();
+                if is_aggregate {
+                    self.aggregate_depth += 1;
+                }
+                if has_window {
+                    self.window_depth += 1;
+                }
                 self.visit_function_args(&function.parameters);
                 self.visit_function_call_args(&function.name, &function.args);
                 if let Some(filter) = &function.filter {
@@ -1377,6 +2003,12 @@ impl Analyzer {
                 }
                 for order in &function.within_group {
                     self.visit_expr(&order.expr);
+                }
+                if is_aggregate {
+                    self.aggregate_depth -= 1;
+                }
+                if has_window {
+                    self.window_depth -= 1;
                 }
             }
             Expr::Case { operand, conditions, else_result, .. } => {
@@ -1402,10 +2034,12 @@ impl Analyzer {
 
     fn visit_function_call_args(&mut self, name: &ObjectName, args: &FunctionArguments) {
         let sqlserver_datepart_function = self.is_sqlserver.then(|| sqlserver_datepart_function_name(name)).flatten();
+        let mysql_timestamp_function = self.is_mysql && is_mysql_timestamp_function(name);
         self.visit_function_args_skipping(args, |index, arg| {
             index == 0
-                && sqlserver_datepart_function
-                    .is_some_and(|function_name| is_sqlserver_datepart_argument(function_name, arg))
+                && ((mysql_timestamp_function && is_mysql_timestamp_unit(arg))
+                    || sqlserver_datepart_function
+                        .is_some_and(|function_name| is_sqlserver_datepart_argument(function_name, arg)))
         });
     }
 
@@ -1445,15 +2079,177 @@ impl Analyzer {
     }
 
     fn push_column(&mut self, qualifier: Option<String>, ident: &Ident) {
+        let span: SqlTextSpan = ident.span.into();
         if let Some(scope_id) = self.current_scope_id() {
             self.columns.push(SqlColumnReference {
                 name: ident.value.clone(),
-                qualifier,
-                span: ident.span.into(),
+                qualifier: qualifier.clone(),
+                span,
                 scope_id,
             });
         }
+        // Projection collection: the accumulator is Some exclusively while a
+        // SELECT projection expression is being visited (nested selects swap it
+        // in visit_select), so subquery columns never leak into outer items.
+        if let Some(item) = self.current_projection_item.as_mut() {
+            item.columns.push(ProjectionColumnRef {
+                name: ident.value.clone(),
+                qualifier,
+                span,
+                aggregated: self.aggregate_depth > 0 || self.window_depth > 0,
+            });
+        }
     }
+
+    /// Remember a two-part qualifier so the unknown-qualifier check can tell
+    /// `b.id` (no such alias) from `a.id` (alias `a`).
+    fn record_qualified_column(&mut self, qualifier: &Ident) {
+        let Some(scope_id) = self.current_scope_id() else {
+            return;
+        };
+        self.qualified_columns.push(QualifiedColumnRef {
+            qualifier: qualifier.value.clone(),
+            span: qualifier.span.into(),
+            scope_id,
+        });
+    }
+
+    /// Remember a relation name of the current scope that is not a physical
+    /// table, so the unknown-qualifier check can resolve it. Returns whether a
+    /// name was recorded.
+    fn record_relation_name(&mut self, ident: &Ident) -> bool {
+        let Some(scope_id) = self.current_scope_id() else {
+            return false;
+        };
+        self.relation_names.push((scope_id, ident.value.to_ascii_lowercase()));
+        true
+    }
+
+    /// Record the alias of a non-physical relation. Returns whether the factor
+    /// carried one.
+    fn record_alias(&mut self, alias: Option<&TableAlias>) -> bool {
+        match alias {
+            Some(alias) => self.record_relation_name(&alias.name),
+            None => false,
+        }
+    }
+
+    /// Mark the current scope as holding a relation whose name the analyzer
+    /// cannot model, so the unknown-qualifier check skips it.
+    fn mark_scope_non_plain(&mut self) {
+        if let Some(scope_id) = self.current_scope_id() {
+            self.non_plain_scopes.insert(scope_id);
+        }
+    }
+
+    /// Two-part qualifiers that name neither a table nor an alias visible in
+    /// the reference scope.
+    ///
+    /// A qualifier resolves against the relations of its own scope and of every
+    /// enclosing scope, so a correlated subquery can still refer to an outer
+    /// alias. Relations cover physical tables, CTE names and their aliases,
+    /// derived-table aliases and the alias of a parenthesized join. Scopes
+    /// holding a relation the analyzer cannot even name (table functions,
+    /// `UNNEST`, `PIVOT`, ...) are skipped: an unresolved qualifier would be a
+    /// guess there.
+    fn unknown_qualifiers(&self) -> Vec<SqlUnknownQualifier> {
+        let mut scope_parents: HashMap<usize, Option<usize>> = HashMap::new();
+        for scope in &self.scopes {
+            scope_parents.insert(scope.id, scope.parent_id);
+        }
+        let mut names_by_scope: HashMap<usize, HashSet<String>> = HashMap::new();
+        for table in &self.tables {
+            let names = names_by_scope.entry(table.scope_id).or_default();
+            names.insert(table.name.to_ascii_lowercase());
+            if let Some(alias) = &table.alias {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (scope_id, name) in &self.relation_names {
+            names_by_scope.entry(*scope_id).or_default().insert(name.clone());
+        }
+
+        let mut unknown = Vec::new();
+        for column in &self.qualified_columns {
+            let mut scope_id = Some(column.scope_id);
+            let mut visible_names: HashSet<String> = HashSet::new();
+            let mut resolvable = true;
+            while let Some(id) = scope_id {
+                if self.non_plain_scopes.contains(&id) {
+                    resolvable = false;
+                    break;
+                }
+                if let Some(names) = names_by_scope.get(&id) {
+                    visible_names.extend(names.iter().cloned());
+                }
+                scope_id = scope_parents.get(&id).copied().flatten();
+            }
+            if !resolvable {
+                continue;
+            }
+            if visible_names.contains(&column.qualifier.to_ascii_lowercase()) {
+                continue;
+            }
+            unknown.push(SqlUnknownQualifier { qualifier: column.qualifier.clone(), span: column.span });
+        }
+        unknown
+    }
+}
+
+/// Split a GROUP BY expression into its `(qualifier, name)` parts when it is a
+/// plain (possibly qualified) identifier — the only shape the conservative
+/// membership check can match against.
+fn plain_identifier_parts(expr: &Expr) -> Option<(Option<String>, String)> {
+    match expr {
+        Expr::Identifier(ident) => Some((None, ident.value.clone())),
+        Expr::CompoundIdentifier(idents) => {
+            let column = idents.last()?;
+            let qualifier =
+                if idents.len() >= 2 { idents.get(idents.len() - 2).map(|ident| ident.value.clone()) } else { None };
+            Some((qualifier, column.value.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn is_aggregate_function_name(name: &str) -> bool {
+    const AGGREGATE_FUNCTION_NAMES: &[&str] = &[
+        "sum",
+        "count",
+        "count_big",
+        "avg",
+        "min",
+        "max",
+        "total",
+        "group_concat",
+        "string_agg",
+        "array_agg",
+        "listagg",
+        "bit_and",
+        "bit_or",
+        "bit_xor",
+        "bool_and",
+        "bool_or",
+        "every",
+        "median",
+        "stddev",
+        "stddev_pop",
+        "stddev_samp",
+        "stdev",
+        "stdevp",
+        "variance",
+        "var_pop",
+        "var_samp",
+        "varp",
+        "json_agg",
+        "jsonb_agg",
+        "json_group_array",
+        "xmlagg",
+        "wm_concat",
+        "approx_count_distinct",
+        "checksum_agg",
+    ];
+    AGGREGATE_FUNCTION_NAMES.contains(&name)
 }
 
 fn table_reference_from_name(
@@ -1464,12 +2260,44 @@ fn table_reference_from_name(
     let parts: Vec<&Ident> = name.0.iter().filter_map(ObjectNamePart::as_ident).collect();
     let table = parts.last()?;
     let schema = if parts.len() >= 2 { parts.get(parts.len() - 2).map(|ident| ident.value.clone()) } else { None };
+    let database = if parts.len() >= 3 { parts.get(parts.len() - 3).map(|ident| ident.value.clone()) } else { None };
 
-    Some(SqlTableReference { name: table.value.clone(), schema, alias, span: table.span.into(), scope_id: scope_id? })
+    Some(SqlTableReference {
+        name: table.value.clone(),
+        database,
+        schema,
+        alias,
+        span: table.span.into(),
+        scope_id: scope_id?,
+    })
 }
 
 fn object_name_last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.iter().rev().find_map(ObjectNamePart::as_ident)
+}
+
+fn is_mysql_timestamp_function(name: &ObjectName) -> bool {
+    let [part] = name.0.as_slice() else {
+        return false;
+    };
+    part.as_ident().is_some_and(|ident| {
+        ident.quote_style.is_none()
+            && (ident.value.eq_ignore_ascii_case("TIMESTAMPADD") || ident.value.eq_ignore_ascii_case("TIMESTAMPDIFF"))
+    })
+}
+
+fn is_mysql_timestamp_unit(arg: &FunctionArg) -> bool {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident))) = arg else {
+        return false;
+    };
+    if ident.quote_style.is_some() {
+        return false;
+    }
+
+    // MySQL treats the first argument as a unit keyword, including ODBC SQL_TSI_ aliases.
+    let unit = ident.value.to_ascii_uppercase();
+    let unit = unit.strip_prefix("SQL_TSI_").unwrap_or(&unit);
+    matches!(unit, "MICROSECOND" | "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "QUARTER" | "YEAR")
 }
 
 fn sqlserver_datepart_function_name(name: &ObjectName) -> Option<&str> {
@@ -1544,4 +2372,561 @@ fn is_sqlserver_datepart_argument(function_name: &str, arg: &FunctionArg) -> boo
 
 fn is_datepart(value: &str, valid_dateparts: &[&str]) -> bool {
     valid_dateparts.iter().any(|datepart| value.eq_ignore_ascii_case(datepart))
+}
+
+#[cfg(test)]
+mod group_by_violation_tests {
+    use super::*;
+
+    fn violations(sql: &str, dialect: Option<&str>) -> Vec<SqlGroupByViolation> {
+        analyze_sql_references(sql, dialect)
+            .unwrap_or_else(|error| panic!("parse failed for {sql:?}: {error}"))
+            .group_by_violations
+    }
+
+    #[test]
+    fn flags_ungrouped_projection_column() {
+        let result = violations("SELECT USER_ID, SUM(MONEY) FROM users GROUP BY USER_NAME", None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].column, "USER_ID");
+        assert_eq!(result[0].qualifier, None);
+    }
+
+    #[test]
+    fn grouped_column_passes() {
+        assert!(violations("SELECT USER_ID, SUM(MONEY) FROM users GROUP BY USER_ID", None).is_empty());
+        assert!(violations("SELECT dept_name, COUNT(*) FROM emp GROUP BY dept_name", None).is_empty());
+    }
+
+    #[test]
+    fn aggregate_wrapped_columns_pass() {
+        assert!(violations("SELECT COUNT(a) FROM t GROUP BY b", None).is_empty());
+        assert!(violations("SELECT a, SUM(b) FROM t GROUP BY a", None).is_empty());
+    }
+
+    #[test]
+    fn alias_grouped_query_passes() {
+        assert!(violations("SELECT a AS x FROM t GROUP BY x", None).is_empty());
+        // `SELECT a, a AS b ... GROUP BY b` groups the same source column twice.
+        assert!(violations("SELECT a, a AS b FROM t GROUP BY b", None).is_empty());
+    }
+
+    #[test]
+    fn unresolved_group_by_shapes_skip_the_check() {
+        assert!(violations("SELECT a FROM t GROUP BY 1", None).is_empty());
+        assert!(violations("SELECT a + b FROM t GROUP BY a + b", None).is_empty());
+    }
+
+    #[test]
+    fn computed_projection_flags_ungrouped_member() {
+        let result = violations("SELECT a + b FROM t GROUP BY a", None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].column, "b");
+    }
+
+    #[test]
+    fn window_function_columns_pass() {
+        assert!(violations("SELECT dept, SUM(sal) OVER (PARTITION BY dept) FROM emp GROUP BY dept", None).is_empty());
+    }
+
+    #[test]
+    fn subquery_columns_do_not_leak() {
+        assert!(violations("SELECT (SELECT max(v) FROM t2) AS m, uid FROM t1 GROUP BY uid", None).is_empty());
+    }
+
+    #[test]
+    fn qualified_references_match_by_qualifier() {
+        let result = violations("SELECT u.id, u.name FROM users u GROUP BY u.id", None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].column, "name");
+        assert_eq!(result[0].qualifier.as_deref(), Some("u"));
+        assert!(violations("SELECT u.id, u.name FROM users u GROUP BY u.id, u.name", None).is_empty());
+    }
+
+    #[test]
+    fn qualifier_asymmetry_resolves_alias_and_table_name() {
+        // Projection qualifier (alias) vs GROUP BY qualifier (table name) refers
+        // to the same table, so the grouped column itself must pass...
+        assert!(violations("SELECT u.id FROM users u GROUP BY users.id", None).is_empty());
+        // ...and the reverse direction.
+        assert!(violations("SELECT users.id FROM users u GROUP BY u.id", None).is_empty());
+        // Columns that are genuinely ungrouped stay flagged under either spelling.
+        let result = violations("SELECT u.id, u.name FROM users u GROUP BY users.id", None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].column, "name");
+    }
+
+    #[test]
+    fn missing_group_by_passes() {
+        assert!(violations("SELECT a, SUM(b) FROM t", None).is_empty());
+    }
+
+    #[test]
+    fn lenient_engines_skip_the_check() {
+        for dialect in ["mysql", "sqlite", "duckdb", "clickhouse", "spark"] {
+            assert!(
+                violations("SELECT USER_ID, SUM(MONEY) FROM users GROUP BY USER_NAME", Some(dialect)).is_empty(),
+                "dialect {dialect}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sql_text_span_tests {
+    use super::*;
+    use sqlparser::tokenizer::Location;
+
+    #[test]
+    fn span_conversion_produces_inclusive_end_column() {
+        // sqlparser's exclusive column 15 for 7-char token starting at 8 maps to inclusive 14.
+        let span = Span { start: Location { line: 1, column: 8 }, end: Location { line: 1, column: 15 } };
+        let text_span: SqlTextSpan = span.into();
+        assert_eq!(text_span, SqlTextSpan { start_line: 1, start_column: 8, end_line: 1, end_column: 14 });
+
+        // 1-character token at column 5: start 5, exclusive end 6 maps to inclusive 5.
+        let single_char = Span { start: Location { line: 1, column: 5 }, end: Location { line: 1, column: 6 } };
+        let single_span: SqlTextSpan = single_char.into();
+        assert_eq!(single_span, SqlTextSpan { start_line: 1, start_column: 5, end_line: 1, end_column: 5 });
+
+        // Multi-line span: end column 10 maps to inclusive 9 on line 2.
+        let multiline = Span { start: Location { line: 1, column: 1 }, end: Location { line: 2, column: 10 } };
+        let multiline_span: SqlTextSpan = multiline.into();
+        assert_eq!(multiline_span, SqlTextSpan { start_line: 1, start_column: 1, end_line: 2, end_column: 9 });
+
+        // Empty span stays zeroed.
+        let empty_span: SqlTextSpan = Span::empty().into();
+        assert_eq!(empty_span, SqlTextSpan { start_line: 0, start_column: 0, end_line: 0, end_column: 0 });
+    }
+
+    #[test]
+    fn reference_analysis_emits_inclusive_spans_before_semicolon() {
+        let sql = "SELECT id, name AS user_name FROM users GROUP BY user_name;";
+        let analysis = analyze_sql_references(sql, Some("generic")).expect("query should analyze");
+
+        // "users" starts at 1-based column 35, length 5 ("users" -> 35..=39).
+        assert_eq!(analysis.tables[0].name, "users");
+        assert_eq!(analysis.tables[0].span.start_line, 1);
+        assert_eq!(analysis.tables[0].span.start_column, 35);
+        assert_eq!(analysis.tables[0].span.end_line, 1);
+        assert_eq!(analysis.tables[0].span.end_column, 39);
+
+        // "id" at col 8..=9 (length 2).
+        let id_col = analysis.columns.iter().find(|col| col.name == "id").unwrap();
+        assert_eq!(id_col.span.start_column, 8);
+        assert_eq!(id_col.span.end_column, 9);
+
+        // "name" at col 12..=15 (length 4).
+        let name_col = analysis.columns.iter().find(|col| col.name == "name").unwrap();
+        assert_eq!(name_col.span.start_column, 12);
+        assert_eq!(name_col.span.end_column, 15);
+
+        // The GROUP BY column reference "user_name" directly before ';' at column 60:
+        // "user_name" starts at column 50, length 9 (50..=58).
+        // It must NOT overshoot to column 59 (which is ';').
+        let group_col = analysis.columns.iter().rfind(|col| col.name == "user_name").unwrap();
+        assert_eq!(group_col.span.start_column, 50);
+        assert_eq!(group_col.span.end_column, 58);
+    }
+
+    #[test]
+    fn group_by_violations_emit_inclusive_spans() {
+        let sql = "SELECT USER_ID, SUM(MONEY) FROM users GROUP BY USER_NAME;";
+        let analysis = analyze_sql_references(sql, Some("postgres")).expect("query should analyze");
+        assert_eq!(analysis.group_by_violations.len(), 1);
+        let violation = &analysis.group_by_violations[0];
+        assert_eq!(violation.column, "USER_ID");
+        // "USER_ID" starts at column 8, length 7 (8..=14).
+        // Must NOT overshoot to column 15 (which is the comma ',').
+        assert_eq!(violation.span.start_line, 1);
+        assert_eq!(violation.span.start_column, 8);
+        assert_eq!(violation.span.end_line, 1);
+        assert_eq!(violation.span.end_column, 14);
+    }
+}
+
+#[cfg(test)]
+mod mysql_table_comment_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_mysql_table_comment_options() {
+        for sql in [
+            "ALTER TABLE yrisk_source COMMENT '风险源定义';",
+            "ALTER TABLE t COMMENT = \"double quoted\";",
+            "ALTER TABLE t COMMENT 'it\\'s escaped';",
+            "CREATE TABLE t (id INT COMMENT 'column') COMMENT='table';",
+            "SELECT 'ALTER TABLE t COMMENT' AS text;",
+            "ALTER TABLE `db`.`table` COMMENT = 'it''s a table';",
+            "/* before */ alter table t comment /* between */ = ''; -- after",
+            "ALTER TABLE t COMMENT 'semi;colon'; SELECT u.id FROM users u;",
+            "ALTER TABLE t COMMENT='x', ADD COLUMN c INT; SELECT * FROM users",
+            "ALTER TABLE t ADD COLUMN c INT, COMMENT='x'; SELECT * FROM users",
+            "ALTER TABLE t ENGINE=InnoDB COMMENT='x'; SELECT * FROM users",
+            "ALTER TABLE t COMMENT='x' ROW_FORMAT=DYNAMIC; SELECT * FROM users",
+            "ALTER TABLE t DEFAULT CHARACTER SET=utf8mb4 COMMENT='x'; SELECT * FROM users",
+        ] {
+            assert!(analyze_sql_references(sql, Some("mysql")).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn keeps_mysql_comment_errors_and_other_statements_visible() {
+        for sql in [
+            "ALTER TABLE t COMMENT;",
+            "ALTER TABLE t COMMENT =;",
+            "ALTER TABLE t COMMENT 123;",
+            "ALTER TABLE t COMMENT NULL;",
+            "ALTER TABLE t COMMENT 'x' COMMENT 'y';",
+            "ALTER TABLE t COMMENT 'x'; SELECT * FROM;",
+            "SELECT FROM; ALTER TABLE t COMMENT 'x';",
+            "ALTER TABLE t COMMENT 'x' garbage;",
+            "ALTER TABLE t COMMENT 'unterminated",
+            "ALTER TABLE t COMMENT 'x'; SELECT FROM;",
+            "ALTER TABLE t COMMENT 'x', ADD COLUMN;",
+            "ALTER TABLE t COMMENT='x' ADD COLUMN c INT;",
+            "ALTER TABLE t COMMENT='x' COMMENT='y';",
+            "ALTER TABLE t COMMENT='x',",
+        ] {
+            assert!(analyze_sql_references(sql, Some("mysql")).is_err(), "{sql}");
+        }
+        assert!(analyze_sql_references("ALTER TABLE t COMMENT 'x'", Some("postgres")).is_err());
+    }
+
+    #[test]
+    fn accepts_mysql_multi_table_update() {
+        for sql in [
+            "UPDATE t1, t2 SET t1.a = t2.b",
+            "UPDATE t1 a, t2 b SET a.x = b.y WHERE a.id = b.id",
+            "UPDATE t1 JOIN t2 ON t1.id = t2.id, t3 SET t1.a = 1",
+            "WITH c AS (SELECT id FROM t) UPDATE t1, c SET t1.a = c.id",
+            "UPDATE t1, (SELECT id FROM t2) AS d SET t1.a = d.id",
+            "UPDATE db.t1, db.t2 SET db.t1.a = 1",
+        ] {
+            assert!(analyze_sql_references(sql, Some("mysql")).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn keeps_invalid_mysql_multi_table_update_errors() {
+        for sql in [
+            "UPDATE t1, SET a = 1",
+            "UPDATE t1, FROM t2 SET t1.a = 1",
+            "UPDATE t1, SET SET a = 1",
+            "UPDATE t1,, t2 SET t1.a = 1",
+            "UPDATE t1, WHERE a = 1",
+        ] {
+            assert!(analyze_sql_references(sql, Some("mysql")).is_err(), "{sql}");
+        }
+        assert!(analyze_sql_references("UPDATE t1, t2 SET t1.a = t2.b", Some("postgres")).is_err());
+    }
+
+    #[test]
+    fn preserves_spans_after_mysql_multi_table_update() {
+        let sql = "UPDATE t1, t2 SET t1.a = t2.b;\nSELECT u.id FROM users u";
+        let analysis = analyze_sql_references(sql, Some("mysql")).unwrap();
+        let users = analysis
+            .tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case("users"))
+            .expect("users must be reported");
+        assert_eq!(users.span.start_line, 2);
+        assert_eq!(analysis.columns[0].span.start_line, 2);
+    }
+
+    #[test]
+    fn preserves_reference_spans_after_mysql_comment() {
+        let sql = "ALTER TABLE t COMMENT '注释';\nSELECT u.id FROM users u";
+        let analysis = analyze_sql_references(sql, Some("mysql")).unwrap();
+        assert_eq!(analysis.tables[0].name, "users");
+        assert_eq!(analysis.tables[0].span.start_line, 2);
+        assert_eq!(analysis.columns[0].name, "id");
+        assert_eq!(analysis.columns[0].span.start_line, 2);
+    }
+}
+
+#[cfg(test)]
+mod table_reference_qualifier_tests {
+    use super::*;
+
+    fn table<'a>(analysis: &'a SqlReferenceAnalysis, name: &str) -> &'a SqlTableReference {
+        analysis
+            .tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| panic!("{name} must be reported as a table reference"))
+    }
+
+    #[test]
+    fn sqlserver_three_part_name_keeps_the_database_qualifier() {
+        // #13947 / #13959: dropping `mk_passport_api` made the editor look the table
+        // up in the current database and flag a valid cross-database query as unknown.
+        let analysis = analyze_sql_references(
+            "select top 10 * from mk_passport_api.dbo.orders order by id desc",
+            Some("sqlserver"),
+        )
+        .unwrap();
+        let orders = table(&analysis, "orders");
+
+        assert_eq!(orders.database.as_deref(), Some("mk_passport_api"));
+        assert_eq!(orders.schema.as_deref(), Some("dbo"));
+    }
+
+    #[test]
+    fn two_part_name_has_no_database_qualifier() {
+        // MySQL reads `db.table` as database.table, so the middle qualifier stays in
+        // the schema slot and nothing may be lifted into `database`.
+        let analysis = analyze_sql_references("select * from shop.orders", Some("mysql")).unwrap();
+        let orders = table(&analysis, "orders");
+
+        assert_eq!(orders.database, None);
+        assert_eq!(orders.schema.as_deref(), Some("shop"));
+    }
+}
+
+#[cfg(test)]
+mod unknown_qualifier_tests {
+    use super::*;
+
+    fn qualifiers(sql: &str, dialect: Option<&str>) -> Vec<String> {
+        let analysis = analyze_sql_references(sql, dialect).expect("query should analyze");
+        analysis.unknown_qualifiers.into_iter().map(|unknown| unknown.qualifier).collect()
+    }
+
+    fn span_text<'a>(sql: &'a str, span: &SqlTextSpan) -> &'a str {
+        let line = sql.lines().nth(span.start_line - 1).expect("line in range");
+        &line[span.start_column - 1..span.end_column]
+    }
+
+    #[test]
+    fn reports_a_qualifier_that_names_no_table_or_alias() {
+        let sql = "SELECT a.id, a.v, b.id FROM t_tx_demo a JOIN t_tx_demo qb on a.id = b.id";
+        let analysis = analyze_sql_references(sql, Some("mysql")).expect("query should analyze");
+
+        // The projection and the join condition both reference the missing alias.
+        assert_eq!(analysis.unknown_qualifiers.len(), 2);
+        assert!(analysis.unknown_qualifiers.iter().all(|unknown| unknown.qualifier == "b"));
+        // The span covers the qualifier, not the whole `b.id` reference.
+        for unknown in &analysis.unknown_qualifiers {
+            assert_eq!(span_text(sql, &unknown.span), "b");
+        }
+    }
+
+    #[test]
+    fn accepts_declared_aliases_and_table_names() {
+        assert!(qualifiers("SELECT a.id FROM t a", Some("mysql")).is_empty());
+        assert!(qualifiers("SELECT t.id FROM t", Some("mysql")).is_empty());
+        assert!(qualifiers("SELECT a.id FROM t a JOIN u b ON a.id = b.id", Some("mysql")).is_empty());
+        // Aliases are compared case-insensitively.
+        assert!(qualifiers("SELECT A.id FROM t a", Some("mysql")).is_empty());
+    }
+
+    #[test]
+    fn ignores_qualified_object_names() {
+        // Three or more parts are qualified object names, never table aliases.
+        assert!(qualifiers("SELECT db.t.id FROM t", Some("mysql")).is_empty());
+        assert!(qualifiers("SELECT db.s.t.c FROM db.s.t", Some("mysql")).is_empty());
+    }
+
+    #[test]
+    fn accepts_derived_table_and_cte_aliases() {
+        // The alias of a derived table is a relation name of the scope.
+        assert!(qualifiers("SELECT x.id FROM (SELECT id FROM t) x", Some("mysql")).is_empty());
+        // The same holds for a CTE: both the CTE name and the alias of its
+        // reference resolve.
+        assert!(qualifiers("WITH demo AS (SELECT id FROM t) SELECT demo.id FROM demo", Some("mysql")).is_empty());
+        assert!(qualifiers("WITH c AS (SELECT id FROM t) SELECT ro.id FROM c ro", Some("mysql")).is_empty());
+        assert!(qualifiers("WITH demo AS (SELECT id, v FROM t) SELECT d.id FROM demo d", Some("mysql")).is_empty());
+    }
+
+    #[test]
+    fn reports_a_qualifier_that_names_no_cte_or_derived_alias() {
+        assert_eq!(
+            qualifiers("WITH demo AS (SELECT id FROM t) SELECT zz.id FROM demo d", Some("mysql")),
+            vec!["zz".to_string()]
+        );
+        assert_eq!(qualifiers("SELECT zz.id FROM (SELECT id FROM t) AS x", Some("mysql")), vec!["zz".to_string()]);
+    }
+
+    #[test]
+    fn reports_a_qualifier_inside_a_cte_body() {
+        // The body is its own scope, so an alias that no relation declares
+        // there is reported even though it sits inside a WITH clause.
+        assert_eq!(
+            qualifiers("WITH c AS (SELECT zz.y FROM t) SELECT c.id FROM c", Some("mysql")),
+            vec!["zz".to_string()]
+        );
+    }
+
+    #[test]
+    fn reports_a_qualifier_that_names_no_parenthesized_join_alias() {
+        // The alias of the parenthesized join and the aliases inside it all
+        // resolve; anything else in that scope is an error. Keeping the inner
+        // aliases resolvable next to the join alias is the same conservative
+        // choice the physical-table path makes (`FROM t x` accepts both `t` and
+        // `x`), so a dialect that hides them once the join is aliased is
+        // under-reported rather than mis-reported.
+        let legit = "SELECT ab.id, a.id, b.id FROM (t1 a JOIN t2 b ON a.id = b.id) ab";
+        assert!(qualifiers(legit, Some("postgres")).is_empty());
+        assert_eq!(
+            qualifiers("SELECT zz.id FROM (t1 a JOIN t2 b ON a.id = b.id) ab", Some("postgres")),
+            vec!["zz".to_string()]
+        );
+    }
+
+    #[test]
+    fn does_not_resolve_a_derived_table_source_in_the_outer_scope() {
+        // `t` belongs to the derived table's own scope, so the outer query
+        // cannot qualify a column with it.
+        assert_eq!(qualifiers("SELECT t.id FROM (SELECT * FROM t) x", Some("mysql")), vec!["t".to_string()]);
+    }
+
+    #[test]
+    fn skips_scopes_with_relations_it_cannot_name() {
+        // Table-valued functions, UNNEST and PIVOT expose names the analyzer
+        // does not model, so the scope stays unexplained instead of guessed.
+        assert!(qualifiers("SELECT zz.id FROM generate_series(1, 10) g", Some("postgres")).is_empty());
+        assert!(qualifiers("SELECT zz.id FROM UNNEST([1, 2]) AS numbers", Some("duckdb")).is_empty());
+        assert!(qualifiers("SELECT zz.id FROM t PIVOT(sum(v) FOR k IN ('a')) p", Some("duckdb")).is_empty());
+        // MSSQL's `FROM t (NOLOCK)` parses as a table with arguments, so it
+        // shares the table-function branch.
+        assert!(qualifiers("SELECT zz.id FROM t (NOLOCK)", Some("sqlserver")).is_empty());
+    }
+
+    #[test]
+    fn accepts_an_outer_alias_in_a_correlated_subquery() {
+        assert!(qualifiers(
+            "SELECT aa.id FROM t aa WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.id = aa.id)",
+            Some("mysql")
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn reports_a_qualifier_without_any_from_clause() {
+        let sql = "SELECT b.id";
+        let analysis = analyze_sql_references(sql, Some("mysql")).expect("query should analyze");
+
+        assert_eq!(analysis.unknown_qualifiers.len(), 1);
+        assert_eq!(analysis.unknown_qualifiers[0].qualifier, "b");
+        assert_eq!(span_text(sql, &analysis.unknown_qualifiers[0].span), "b");
+    }
+
+    #[test]
+    fn skips_dialects_where_a_qualifier_may_name_a_schema() {
+        // `SELECT emp.no FROM dual` resolves `emp` as a schema in Oracle, so the
+        // qualifier is legitimately absent from the FROM scope.
+        for dialect in ["oracle", "dameng", "snowflake", "generic"] {
+            assert!(qualifiers("SELECT emp.no FROM dual", Some(dialect)).is_empty(), "{dialect}");
+        }
+        assert!(qualifiers("SELECT emp.no FROM dual", None).is_empty());
+        // The same shape is invalid where the FROM scope is authoritative.
+        assert_eq!(qualifiers("SELECT emp.no FROM dual", Some("mysql")), vec!["emp".to_string()]);
+    }
+
+    #[test]
+    fn reports_unknown_qualifiers_for_every_scoped_dialect() {
+        // Every dialect whose FROM scope is authoritative has to run the check.
+        // Narrowing that list would otherwise keep this suite green.
+        for dialect in ["mysql", "postgres", "sqlite", "sqlserver", "clickhouse", "duckdb", "spark"] {
+            assert_eq!(qualifiers("SELECT b.id FROM t a", Some(dialect)), vec!["b".to_string()], "{dialect}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod oracle_add_columns_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_parenthesized_add_and_preserves_following_references() {
+        let sql = r#"ALTER TABLE DEMO_1 ADD (TYPE_SOURCE VARCHAR2 (1));
+ALTER TABLE DEMO_2 ADD (TYPE_SOURCE VARCHAR2 (1));
+ALTER TABLE DEMO_3 ADD (TYPE_SOURCE VARCHAR2 (1));
+alter table "APP"."T" add /* columns */ ("Source" VARCHAR2(1) DEFAULT 'A' NOT NULL, amount NUMBER(10, 2));
+SELECT t.id FROM items t;"#;
+        for dialect in ["oracle", "oceanbase-oracle", "dameng"] {
+            let analysis = analyze_sql_references(sql, Some(dialect)).unwrap();
+            assert_eq!(analysis.tables.len(), 1);
+            assert_eq!(analysis.tables[0].name, "items");
+            assert_eq!(analysis.tables[0].span.start_line, 5);
+            assert_eq!(analysis.tables[0].span.start_column, 18);
+        }
+    }
+
+    #[test]
+    fn keeps_same_line_offsets_after_quoted_identifiers() {
+        let sql = r#"ALTER TABLE t ADD ("来源" VARCHAR2(1)); SELECT * FROM items;"#;
+        let analysis = analyze_sql_references(sql, Some("oracle")).unwrap();
+        let prefix = sql.split_once("items").unwrap().0;
+        assert_eq!(analysis.tables[0].span.start_column, prefix.chars().count() + 1);
+    }
+
+    #[test]
+    fn rejects_malformed_add_and_keeps_other_dialects_unchanged() {
+        for sql in [
+            "ALTER TABLE t ADD ();",
+            "ALTER TABLE t ADD (c);",
+            "ALTER TABLE t ADD (VARCHAR2(1));",
+            "ALTER TABLE t ADD (c NUMBER,);",
+            "ALTER TABLE t ADD (c VARCHAR2(1);",
+            "ALTER TABLE t ADD (c NUMBER) nonsense;",
+        ] {
+            assert!(analyze_sql_references(sql, Some("oracle")).is_err(), "{sql}");
+        }
+        for dialect in ["generic", "postgres", "sqlite"] {
+            assert!(analyze_sql_references("ALTER TABLE t ADD (c NUMBER);", Some(dialect)).is_err(), "{dialect}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod postgres_parser_gap_tests {
+    use super::*;
+
+    /// #14829: `DROP INDEX CONCURRENTLY [IF EXISTS] name` is valid PostgreSQL (and
+    /// Kingbase) that sqlparser 0.62 cannot parse — the generic `parse_drop` consumes
+    /// `CONCURRENTLY` as the index name and the trailing `IF EXISTS ...` becomes a
+    /// second statement whose parse fails at `IF`. The gap has to route the statement
+    /// to an empty analysis instead of a bogus syntax error.
+    #[test]
+    fn drop_index_concurrently_is_documented_as_a_postgres_parser_gap() {
+        let sql = "DROP INDEX CONCURRENTLY IF EXISTS yxy_bchd_db.idx_x;";
+        assert!(
+            Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+            "sqlparser 0.62 must still fail to parse it, otherwise the gap hides a real fix upstream"
+        );
+        assert!(starts_with_postgres_parser_gap_sql(sql), "the gap must cover the statement");
+
+        let analysis = analyze_sql_references(sql, Some("postgres"))
+            .expect("the gap must return an empty analysis instead of a parse error");
+        assert!(analysis.tables.is_empty());
+        assert!(analysis.columns.is_empty());
+    }
+
+    #[test]
+    fn drop_index_without_concurrently_still_parses_and_analyzes() {
+        // `DROP INDEX [IF EXISTS] name` is fully supported by sqlparser: no gap, and
+        // the statement analyzes without a bogus parse error. DROP statements carry no
+        // FROM clause, so the reference analysis is legitimately empty — the property
+        // under test is "no parse error", not the reference set.
+        let sql = "DROP INDEX IF EXISTS yxy_bchd_db.idx_x;";
+        assert!(!starts_with_postgres_parser_gap_sql(sql), "no gap for statements sqlparser already parses");
+
+        let analysis = analyze_sql_references(sql, Some("postgres")).expect("plain DROP INDEX should analyze");
+        assert!(analysis.tables.is_empty());
+        assert!(analysis.columns.is_empty());
+    }
+
+    #[test]
+    fn drop_index_gap_does_not_over_match() {
+        // The gap is word-boundary anchored: only statements that actually spell
+        // `DROP INDEX CONCURRENTLY` skip the analyzer. A plain `DROP INDEX` with an
+        // index literally named "concurrently" parses into the same shape — that is
+        // sqlparser's own reading, not the gap's business.
+        assert!(starts_with_postgres_parser_gap_sql("drop index concurrently if exists t.idx"));
+        assert!(!starts_with_postgres_parser_gap_sql("drop index if exists concurrently_idx"));
+        assert!(!starts_with_postgres_parser_gap_sql("DROP INDEX CONCURRENTLYXY"));
+        assert!(!starts_with_postgres_parser_gap_sql("select 1"));
+    }
 }

@@ -13,9 +13,15 @@ import {
   dataTypeLengthUnitValue,
   DATA_TYPE_OPTIONS,
   defaultNewColumnDataType,
+  displayColumnNameWithInvisibleCharacters,
   draftColumnNameForSql,
   getDataTypeLengthUnitOptions,
   getDefaultLengthForType,
+  generateIndexName,
+  generateUniqueIndexName,
+  generateShortIndexName,
+  generateUniqueShortIndexName,
+  specialIndexColumnIssue,
   hasExistingColumnTypeChange,
   isDataTypeLengthDisabled,
   isDamengIdentityCompatibleDataType,
@@ -25,6 +31,7 @@ import {
   matchesCopySourceColumnSearch,
   mysqlEnumDataType,
   parseExtraToColumnExtra,
+  parseMysqlGeneratedColumnExtra,
   rehydrateColumnDraftsFromMetadata,
   resolveInsertColumnIndex,
   restoreCharacterLengthUnitsAfterSave,
@@ -36,73 +43,143 @@ import {
 } from "@/lib/table/tableStructureEditorState";
 
 describe("tableStructureEditorState", () => {
+  describe("index naming", () => {
+    it("uses a lowercase type prefix and the initial field name", () => {
+      expect(generateShortIndexName("Prop_Code")).toBe("idx_prop_code");
+      expect(generateShortIndexName("email", { isUnique: true })).toBe("uk_email");
+      expect(generateShortIndexName("title", { indexType: "FULLTEXT" })).toBe("ft_title");
+      expect(generateShortIndexName("location", { indexType: "SPATIAL" })).toBe("sp_location");
+      expect(generateShortIndexName("id", { isPrimary: true })).toBe("PRIMARY");
+      expect(generateShortIndexName("")).toBe("");
+    });
+
+    it("keeps long names deterministic and distinguishes truncated column names", () => {
+      const name = generateShortIndexName("a".repeat(90));
+      expect(name).toHaveLength(63);
+      expect(name).toMatch(/^idx_.*_[0-9a-f]{8}$/);
+      expect(generateShortIndexName("a".repeat(90))).toBe(name);
+      expect(generateShortIndexName("a".repeat(89) + "b")).not.toBe(name);
+      expect(generateShortIndexName("a".repeat(90), { maxLength: 64 })).toHaveLength(64);
+    });
+
+    it("resolves case-insensitive collisions while retaining type prefixes and limits", () => {
+      expect(generateUniqueShortIndexName("email", ["IDX_EMAIL", "idx_email_2"])).toBe("idx_email_3");
+      expect(generateUniqueShortIndexName("email", ["UK_EMAIL"], { isUnique: true })).toBe("uk_email_2");
+      const base = generateShortIndexName("a".repeat(90));
+      const next = generateUniqueShortIndexName("a".repeat(90), [base]);
+      expect(next).toHaveLength(63);
+      expect(next).toMatch(/^idx_.*_[0-9a-f]{8}_2$/);
+    });
+
+    it("preserves legacy callers and table-qualified names for shared namespaces", () => {
+      expect(generateIndexName("users", ["email"])).toBe("USERS_EMAIL_IDX");
+      expect(generateIndexName("orders", ["email"])).toBe("ORDERS_EMAIL_IDX");
+      expect(generateIndexName("users", ["email", "region"])).toBe("USERS_EMAIL_REGION_IDX");
+      expect(generateUniqueIndexName("users", ["email"], ["USERS_EMAIL_IDX"])).toBe("USERS_EMAIL_IDX_2");
+    });
+
+    it("preserves Chinese field names and provides deterministic names for symbols", () => {
+      const field = "\u5c5e\u6027";
+      expect(generateShortIndexName(field)).toBe(`idx_${field}`);
+      expect(generateUniqueShortIndexName(field, [`uk_${field}`], { isUnique: true })).toBe(`uk_${field}_2`);
+      const longName = generateShortIndexName(field.repeat(40), { maxLength: 64 });
+      expect(longName).toHaveLength(64);
+      expect(longName).toMatch(/_[0-9a-f]{8}$/);
+      expect(generateShortIndexName("---")).toMatch(/^idx_column_[0-9a-f]{8}$/);
+      expect(generateShortIndexName("---")).not.toBe(generateShortIndexName("+++"));
+      expect(generateShortIndexName("\u{10400}")).toMatch(/^idx_column_[0-9a-f]{8}$/);
+    });
+  });
+
+  describe("special index columns", () => {
+    const field = (dataType: string, isNullable = false) => ({ dataType, isNullable });
+
+    it("allows composite text searches but rejects JSON, numbers, and unique fulltext", () => {
+      expect(specialIndexColumnIssue("mysql", "FULLTEXT", [field("varchar(255)"), field("longtext")])).toBeNull();
+      for (const type of ["json", "int", "blob"]) expect(specialIndexColumnIssue("mysql", "FULLTEXT", [field(type)])).toBe("fulltextIndexColumns");
+      expect(specialIndexColumnIssue("mysql", "FULLTEXT", [field("text")], true)).toBe("specialIndexUnique");
+    });
+
+    it("requires one non-null geometry for MySQL spatial indexes", () => {
+      expect(specialIndexColumnIssue("mysql", "SPATIAL", [field("point")])).toBeNull();
+      expect(specialIndexColumnIssue("mysql", "SPATIAL", [field("polygon", true)])).toBe("spatialIndexNullable");
+      expect(specialIndexColumnIssue("mysql", "SPATIAL", [field("point"), field("geometry")])).toBe("spatialIndexColumn");
+      expect(specialIndexColumnIssue("mysql", "SPATIAL", [field("varchar(64)")])).toBe("spatialIndexColumn");
+      expect(specialIndexColumnIssue("mysql", "SPATIAL", [field("geography")])).toBe("spatialIndexColumn");
+      expect(specialIndexColumnIssue("sqlserver", "SPATIAL", [field("geography", true)])).toBeNull();
+      expect(specialIndexColumnIssue("postgres", "GIST", [field("geometry", true)])).toBeNull();
+    });
+  });
+
   describe("DuckDB type parameters", () => {
-    it.each([
-      "TINYINT",
-      "INT1",
-      "SMALLINT",
-      "INT2",
-      "SHORT",
-      "INT16",
-      "INTEGER",
-      "INT",
-      "INT4",
-      "SIGNED",
-      "INTEGRAL",
-      "INT32",
-      "BIGINT",
-      "INT8",
-      "LONG",
-      "OID",
-      "INT64",
-      "HUGEINT",
-      "INT128",
-      "UTINYINT",
-      "UINT8",
-      "USMALLINT",
-      "UINT16",
-      "UINTEGER",
-      "UINT32",
-      "UBIGINT",
-      "UINT64",
-      "UHUGEINT",
-      "UINT128",
-      "REAL",
-      "FLOAT4",
-      "DOUBLE",
-      "DOUBLE PRECISION",
-      "FLOAT8",
-      "BOOLEAN",
-      "BOOL",
-      "LOGICAL",
-      "BLOB",
-      "BYTEA",
-      "BINARY",
-      "VARBINARY",
-      "BIT",
-      "BITSTRING",
-      "VARINT",
-      "BIGNUM",
-      "DATE",
-      "TIME",
-      "TIME WITHOUT TIME ZONE",
-      "TIME WITH TIME ZONE",
-      "TIMETZ",
-      "TIMESTAMPTZ",
-      "TIMESTAMP WITH TIME ZONE",
-      "TIMESTAMP_S",
-      "TIMESTAMP_MS",
-      "TIMESTAMP_NS",
-      "UUID",
-      "GUID",
-      "JSON",
-      "INTERVAL",
-    ])("does not populate, expose, or save modifiers for %s", (baseType) => {
-      expect(getDefaultLengthForType("duckdb", baseType)).toBe("");
-      expect(isDataTypeLengthDisabled("duckdb", baseType)).toBe(true);
-      expect(dataTypeLengthInputValue("duckdb", `${baseType}(11)`)).toBe("");
-      expect(combineDataTypeForDatabase("duckdb", baseType, "11")).toBe(baseType);
-      expect(combineDataTypeForDatabase("duckdb", baseType.toLowerCase(), "10,2")).toBe(baseType.toLowerCase());
+    it("does not populate, expose, or save modifiers for %s", () => {
+      for (const baseType of [
+        "TINYINT",
+        "INT1",
+        "SMALLINT",
+        "INT2",
+        "SHORT",
+        "INT16",
+        "INTEGER",
+        "INT",
+        "INT4",
+        "SIGNED",
+        "INTEGRAL",
+        "INT32",
+        "BIGINT",
+        "INT8",
+        "LONG",
+        "OID",
+        "INT64",
+        "HUGEINT",
+        "INT128",
+        "UTINYINT",
+        "UINT8",
+        "USMALLINT",
+        "UINT16",
+        "UINTEGER",
+        "UINT32",
+        "UBIGINT",
+        "UINT64",
+        "UHUGEINT",
+        "UINT128",
+        "REAL",
+        "FLOAT4",
+        "DOUBLE",
+        "DOUBLE PRECISION",
+        "FLOAT8",
+        "BOOLEAN",
+        "BOOL",
+        "LOGICAL",
+        "BLOB",
+        "BYTEA",
+        "BINARY",
+        "VARBINARY",
+        "BIT",
+        "BITSTRING",
+        "VARINT",
+        "BIGNUM",
+        "DATE",
+        "TIME",
+        "TIME WITHOUT TIME ZONE",
+        "TIME WITH TIME ZONE",
+        "TIMETZ",
+        "TIMESTAMPTZ",
+        "TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_NS",
+        "UUID",
+        "GUID",
+        "JSON",
+        "INTERVAL",
+      ]) {
+        expect(getDefaultLengthForType("duckdb", baseType)).toBe("");
+        expect(isDataTypeLengthDisabled("duckdb", baseType)).toBe(true);
+        expect(dataTypeLengthInputValue("duckdb", `${baseType}(11)`)).toBe("");
+        expect(combineDataTypeForDatabase("duckdb", baseType, "11")).toBe(baseType);
+        expect(combineDataTypeForDatabase("duckdb", baseType.toLowerCase(), "10,2")).toBe(baseType.toLowerCase());
+      }
     });
 
     it("uses FLOAT mantissa precision instead of MySQL precision and scale", () => {
@@ -118,25 +195,27 @@ describe("tableStructureEditorState", () => {
       }
     });
 
-    it.each([
-      ["DECIMAL", "10,2"],
-      ["NUMERIC", "38,0"],
-      ["DEC", "12,3"],
-      ["VARCHAR", "255"],
-      ["CHAR", "1"],
-      ["CHARACTER", "20"],
-      ["CHARACTER VARYING", "20"],
-      ["BPCHAR", "20"],
-      ["STRING", "20"],
-      ["TEXT", "20"],
-      ["NVARCHAR", "20"],
-      ["TIMESTAMP", "9"],
-      ["DATETIME", "3"],
-      ["TIMESTAMP_US", "3"],
-    ])("preserves supported %s parameters", (baseType, params) => {
-      expect(isDataTypeLengthDisabled("duckdb", baseType)).toBe(false);
-      expect(combineDataTypeForDatabase("duckdb", baseType, params)).toBe(`${baseType}(${params})`);
-      expect(dataTypeLengthInputValue("duckdb", `${baseType}(${params})`)).toBe(params);
+    it("preserves supported %s parameters", () => {
+      for (const [baseType, params] of [
+        ["DECIMAL", "10,2"],
+        ["NUMERIC", "38,0"],
+        ["DEC", "12,3"],
+        ["VARCHAR", "255"],
+        ["CHAR", "1"],
+        ["CHARACTER", "20"],
+        ["CHARACTER VARYING", "20"],
+        ["BPCHAR", "20"],
+        ["STRING", "20"],
+        ["TEXT", "20"],
+        ["NVARCHAR", "20"],
+        ["TIMESTAMP", "9"],
+        ["DATETIME", "3"],
+        ["TIMESTAMP_US", "3"],
+      ]) {
+        expect(isDataTypeLengthDisabled("duckdb", baseType)).toBe(false);
+        expect(combineDataTypeForDatabase("duckdb", baseType, params)).toBe(`${baseType}(${params})`);
+        expect(dataTypeLengthInputValue("duckdb", `${baseType}(${params})`)).toBe(params);
+      }
     });
 
     it("normalizes stale scalar metadata without rewriting compound or user-defined types", () => {
@@ -200,6 +279,23 @@ describe("tableStructureEditorState", () => {
       expect(combineDataTypeForDatabase("duckdb", "custom_type", "10")).toBe("custom_type(10)");
       expect(combineDataTypeForDatabase("duckdb", "DECIMAL", "39,0")).toBe("DECIMAL(39,0)");
       expect(combineDataTypeForDatabase("duckdb", "VARCHAR", "-1")).toBe("VARCHAR(-1)");
+    });
+  });
+
+  describe("Dameng temporal precision", () => {
+    it("restores timestamp and time precision reported in DATA_SCALE", () => {
+      const drafts = createColumnDrafts(
+        [
+          { name: "updated_at", data_type: "TIMESTAMP", numeric_scale: 6, is_nullable: true, column_default: null, is_primary_key: false },
+          { name: "created_at", data_type: "TIMESTAMP", numeric_scale: 0, is_nullable: true, column_default: null, is_primary_key: false },
+          { name: "clock_time", data_type: "TIME", numeric_scale: 3, is_nullable: true, column_default: null, is_primary_key: false },
+        ],
+        "dameng",
+      );
+
+      expect(drafts.map((column) => column.dataType)).toEqual(["TIMESTAMP(6)", "TIMESTAMP(0)", "TIME(3)"]);
+      expect(drafts.map((column) => column.original?.data_type)).toEqual(drafts.map((column) => column.dataType));
+      expect(hasExistingColumnTypeChange(drafts)).toBe(false);
     });
   });
 
@@ -294,16 +390,57 @@ describe("tableStructureEditorState", () => {
     });
   });
 
-  it("keeps existing Oracle trigger drafts read-only until full source editing is available", () => {
-    const [existing] = createTriggerDrafts([{ name: "ORDERS_AUDIT", timing: "AFTER EACH ROW", event: "INSERT OR UPDATE", statement: "BEGIN NULL; END;" }]);
-    if (!existing) throw new Error("expected an existing trigger draft");
+  it("allows existing Oracle trigger drafts to be edited only when the source is a plain body", () => {
+    const [existing, unstructured, missingSource] = createTriggerDrafts([
+      { name: "ORDERS_AUDIT", timing: "AFTER EACH ROW", event: "INSERT OR UPDATE", statement: "BEGIN NULL; END;", enabled: false },
+      { name: "ORDERS_WHEN", timing: "BEFORE EACH ROW", event: "INSERT", statement: "TRIGGER ORDERS_WHEN\nBEFORE INSERT ON ORDERS\nFOR EACH ROW\nWHEN (NEW.ID > 0)\nBEGIN NULL; END;" },
+      { name: "ORDERS_EMPTY", timing: "BEFORE EACH ROW", event: "INSERT" },
+    ]);
+    if (!existing || !unstructured || !missingSource) throw new Error("expected existing trigger drafts");
 
-    expect(canEditStructuredTriggerDraft("oracle", existing)).toBe(false);
+    expect(existing.enabled).toBe(false);
+    expect(canEditStructuredTriggerDraft("oracle", existing)).toBe(true);
+    expect(canEditStructuredTriggerDraft("oracle", unstructured)).toBe(false);
+    expect(canEditStructuredTriggerDraft("oracle", missingSource)).toBe(false);
     expect(canEditStructuredTriggerDraft(undefined, existing)).toBe(false);
     expect(canEditStructuredTriggerDraft("mysql", existing)).toBe(true);
     expect(canEditStructuredTriggerDraft("sqlserver", existing)).toBe(true);
     expect(
       canEditStructuredTriggerDraft("oracle", {
+        id: "new:trigger",
+        name: "ORDERS_AUDIT",
+        timing: "AFTER EACH ROW",
+        event: "INSERT",
+        statement: "BEGIN NULL; END;",
+        markedForDrop: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("allows existing Dameng trigger drafts to be edited only without a WHEN clause or complete source", () => {
+    const [existing, withCondition, completeSource] = createTriggerDrafts([
+      { name: "ORDERS_AUDIT", timing: "AFTER EACH ROW", event: "INSERT", statement: "BEGIN NULL; END;", enabled: true },
+      {
+        name: "ORDERS_WHEN",
+        timing: "BEFORE EACH ROW",
+        event: "INSERT",
+        statement: "BEGIN NULL; END;",
+        condition: "NEW.ID > 0",
+      },
+      {
+        name: "ORDERS_FULL",
+        timing: "BEFORE EACH ROW",
+        event: "INSERT",
+        statement: 'CREATE OR REPLACE TRIGGER "APP"."ORDERS_FULL" BEFORE INSERT ON "APP"."ORDERS" FOR EACH ROW BEGIN NULL; END;',
+      },
+    ]);
+    if (!existing || !withCondition || !completeSource) throw new Error("expected existing trigger drafts");
+
+    expect(canEditStructuredTriggerDraft("dameng", existing)).toBe(true);
+    expect(canEditStructuredTriggerDraft("dameng", withCondition)).toBe(false);
+    expect(canEditStructuredTriggerDraft("dameng", completeSource)).toBe(false);
+    expect(
+      canEditStructuredTriggerDraft("dameng", {
         id: "new:trigger",
         name: "ORDERS_AUDIT",
         timing: "AFTER EACH ROW",
@@ -460,6 +597,33 @@ describe("tableStructureEditorState", () => {
     expect(parseExtraToColumnExtra("identity(1,1)", "postgres")).toEqual({});
   });
 
+  it("parses mysql generated-column metadata into the editable extra", () => {
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS (`price` * `quantity`) STORED", "mysql")).toEqual({
+      generated: { expression: "`price` * `quantity`", storage: "STORED" },
+    });
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS (lower(`name`)) VIRTUAL", "mysql")).toEqual({
+      generated: { expression: "lower(`name`)", storage: "VIRTUAL" },
+    });
+    // MariaDB PERSISTENT normalizes to STORED, matching the backend introspection.
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS (`a` + 1) PERSISTENT", "mysql")).toEqual({
+      generated: { expression: "`a` + 1", storage: "STORED" },
+    });
+    // Storage omitted: MySQL defaults to VIRTUAL.
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS (json_extract(`doc`, '$.x'))", "mysql")).toEqual({
+      generated: { expression: "json_extract(`doc`, '$.x')", storage: "VIRTUAL" },
+    });
+    // Plain columns and identity columns stay untouched.
+    expect(parseMysqlGeneratedColumnExtra("auto_increment")).toBeUndefined();
+    expect(parseMysqlGeneratedColumnExtra("GENERATED ALWAYS AS IDENTITY")).toBeUndefined();
+    expect(parseMysqlGeneratedColumnExtra("")).toBeUndefined();
+    // Identity extras for postgres must not leak into the mysql branch.
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS IDENTITY", "postgres")).toEqual({
+      identity: { generation: "ALWAYS" },
+    });
+    // Other dialects never parse mysql generated columns.
+    expect(parseExtraToColumnExtra("GENERATED ALWAYS AS (1) STORED", "sqlite")).toEqual({});
+  });
+
   it("keeps mysql unsigned attributes in the editable base type", () => {
     expect(splitDataType("int(11) unsigned")).toEqual({ baseType: "int unsigned", params: "11" });
     expect(splitDataType("bigint(20) unsigned zerofill")).toEqual({
@@ -569,10 +733,13 @@ describe("tableStructureEditorState", () => {
     expect(combineDataTypeForDatabaseWithLengthUnit("dameng", "varchar2", "255", "")).toBe("varchar2(255)");
   });
 
-  it("separates and reconstructs Oracle character length units", () => {
-    expect(dataTypeLengthInputValue("oracle", "VARCHAR2(255 CHAR)")).toBe("255");
-    expect(dataTypeLengthUnitValue("oracle", "VARCHAR2(255 CHAR)")).toBe("CHAR");
-    expect(combineDataTypeForDatabaseWithLengthUnit("oracle", "VARCHAR2", "64", "BYTE")).toBe("VARCHAR2(64 BYTE)");
+  it("separates and reconstructs %s character length units", () => {
+    for (const databaseType of ["oracle", "oceanbase-oracle"] as const) {
+      expect(dataTypeLengthInputValue(databaseType, "VARCHAR2(255 CHAR)")).toBe("255");
+      expect(dataTypeLengthUnitValue(databaseType, "VARCHAR2(255 CHAR)")).toBe("CHAR");
+      expect(combineDataTypeForDatabaseWithLengthUnit(databaseType, "VARCHAR2", "64", "BYTE")).toBe("VARCHAR2(64 BYTE)");
+      expect(getDataTypeLengthUnitOptions(databaseType, "NVARCHAR2(10)")).toEqual([]);
+    }
   });
 
   it("does not reinterpret unsupported length parameters or dialects", () => {
@@ -624,13 +791,15 @@ describe("tableStructureEditorState", () => {
     expect(restored?.original?.data_type).toBe("VARCHAR2(255 BYTE)");
   });
 
-  it("keeps a saved Oracle length unit when refreshed metadata omits it", () => {
-    const [legacyAgentDraft] = createColumnDrafts([{ name: "DISPLAY_NAME", data_type: "VARCHAR2(255)", is_nullable: true, column_default: null, is_primary_key: false, extra: null }], "oracle");
+  it("keeps a saved %s length unit when refreshed metadata omits it", () => {
+    for (const databaseType of ["oracle", "oceanbase-oracle"] as const) {
+      const [legacyAgentDraft] = createColumnDrafts([{ name: "DISPLAY_NAME", data_type: "VARCHAR2(255)", is_nullable: true, column_default: null, is_primary_key: false, extra: null }], databaseType);
 
-    const [restored] = restoreCharacterLengthUnitsAfterSave("oracle", [legacyAgentDraft!], new Map([["display_name", "VARCHAR2(255 CHAR)"]]));
+      const [restored] = restoreCharacterLengthUnitsAfterSave(databaseType, [legacyAgentDraft!], new Map([["display_name", "VARCHAR2(255 CHAR)"]]));
 
-    expect(restored?.dataType).toBe("VARCHAR2(255 CHAR)");
-    expect(restored?.original?.data_type).toBe("VARCHAR2(255 CHAR)");
+      expect(restored?.dataType).toBe("VARCHAR2(255 CHAR)");
+      expect(restored?.original?.data_type).toBe("VARCHAR2(255 CHAR)");
+    }
   });
 
   it("does not add MySQL display lengths when choosing SQLite-family types", () => {
@@ -1060,5 +1229,26 @@ describe("draftColumnNameForSql", () => {
     expect(draftColumnNameForSql("  content1", "  content1")).toBe("  content1");
     expect(draftColumnNameForSql("content1 ", "content1 ")).toBe("content1 ");
     expect(draftColumnNameForSql("plain", "plain")).toBe("plain");
+  });
+});
+
+describe("displayColumnNameWithInvisibleCharacters", () => {
+  it("leaves ordinary names untouched", () => {
+    expect(displayColumnNameWithInvisibleCharacters("order_id")).toBe("order_id");
+    expect(displayColumnNameWithInvisibleCharacters("金额 amount")).toBe("金额 amount");
+  });
+
+  it("spells out control, format and non-ASCII space characters", () => {
+    expect(displayColumnNameWithInvisibleCharacters("id\u200B")).toBe("id\\u200B");
+    expect(displayColumnNameWithInvisibleCharacters("a\u00A0b")).toBe("a\\u00A0b");
+    expect(displayColumnNameWithInvisibleCharacters("a\u3000b")).toBe("a\\u3000b");
+    expect(displayColumnNameWithInvisibleCharacters("a\tb")).toBe("a\\u0009b");
+    expect(displayColumnNameWithInvisibleCharacters("a\uFEFFb")).toBe("a\\uFEFFb");
+  });
+
+  it("reveals leading and trailing ASCII spaces but keeps inner spaces", () => {
+    expect(displayColumnNameWithInvisibleCharacters("currency ")).toBe("currency\\u0020");
+    expect(displayColumnNameWithInvisibleCharacters(" currency")).toBe("\\u0020currency");
+    expect(displayColumnNameWithInvisibleCharacters("first name")).toBe("first name");
   });
 });

@@ -1,6 +1,6 @@
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 
-use crate::models::connection::{ConnectionConfig, DatabaseType};
+use crate::models::connection::{ConnectionConfig, DatabaseType, OracleConnectVariant};
 use crate::path_utils::expand_tilde;
 
 const OCEANBASE_ORACLE_COMPATIBLE_OJDBC_VERSION_KEY: &str = "compatibleOjdbcVersion";
@@ -149,6 +149,14 @@ pub fn agent_connect_params_with_role(
         String::new()
     };
     let (agent_host, agent_port) = if is_h2_file_connection(config) { ("", 0) } else { (host, port) };
+    // The SQL Server legacy Agent applies the connection init script to every physical
+    // JDBC connection, so session SET options (for example ARITHABORT ON) match the
+    // native driver instead of falling back to the database defaults.
+    let init_batches = if config.db_type == DatabaseType::SqlServer {
+        config.init_script.as_deref().map_or_else(Vec::new, dbx_sql_core::sql::split_sql_batches)
+    } else {
+        Vec::new()
+    };
 
     let mut params = serde_json::json!({
         "host": agent_host,
@@ -178,13 +186,29 @@ pub fn agent_connect_params_with_role(
         "driver_profile": config.driver_profile.as_deref().unwrap_or(""),
         "sessionRole": session_role.as_str(),
         "database_type": config.db_type,
+        "init_batches": init_batches,
     });
     if config.db_type == DatabaseType::ZooKeeper {
         params["connection_timeout_ms"] = serde_json::json!(
             (config.effective_connect_timeout_secs() * 1000).max(ZOOKEEPER_MIN_CONNECTION_TIMEOUT_MS)
         );
     }
+    if config.db_type == DatabaseType::Cnosdb {
+        params["tenant"] = serde_json::json!(cnosdb_tenant(config));
+    }
     Ok(params)
+}
+
+fn cnosdb_tenant(config: &ConnectionConfig) -> String {
+    config
+        .external_config
+        .as_ref()
+        .and_then(|value| value.get("tenant"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("cnosdb")
+        .to_string()
 }
 
 fn oracle_uses_sysdba(config: &ConnectionConfig) -> bool {
@@ -375,63 +399,42 @@ pub fn oracle_error_with_driver_hint(config: &ConnectionConfig, err: &str) -> St
 }
 
 pub fn oracle_alternate_connect_configs(config: &ConnectionConfig, err: &str) -> Vec<ConnectionConfig> {
-    if config.db_type != DatabaseType::Oracle {
-        return Vec::new();
-    }
-    if config.oracle_connection_type.as_deref() == Some("tns") {
-        // TNS owns its complete address/failover descriptor; host-based retries would
-        // replace the configured alias with unrelated Service Name/SID URLs.
-        return Vec::new();
-    }
-    if config.connection_string.as_deref().is_some_and(|value| !value.trim().is_empty()) {
-        return Vec::new();
-    }
+    use OracleConnectVariant::*;
+
     if !oracle_listener_error_can_retry(err) {
         return Vec::new();
     }
-
-    let database = config.effective_database().unwrap_or("").trim();
-    if database.is_empty() {
+    let Some(current) = OracleConnectVariant::from_config(config, config.effective_database().unwrap_or("")) else {
         return Vec::new();
-    }
-
-    let host = config.host.trim();
-    let port = config.port;
-    let current_url = oracle_jdbc_connection_string(config, host, port, database).unwrap_or_default();
-    let service_url = oracle_service_jdbc_url(host, port, database);
-    let sid_url = oracle_sid_jdbc_url(host, port, database);
-    let legacy_service_url = oracle_legacy_service_jdbc_url(host, port, database);
-    let descriptor_service_url = oracle_descriptor_jdbc_url(host, port, database, "SERVICE_NAME");
-    let descriptor_sid_url = oracle_descriptor_jdbc_url(host, port, database, "SID");
-
-    let normalized = err.to_lowercase();
-    let candidates = if normalized.contains("ora-12505") {
-        vec![service_url, descriptor_service_url, legacy_service_url]
-    } else if normalized.contains("ora-12514") {
-        vec![sid_url, descriptor_sid_url, legacy_service_url]
-    } else {
-        match config.oracle_connection_type.as_deref() {
-            Some("sid") => vec![service_url, legacy_service_url, descriptor_sid_url, descriptor_service_url],
-            _ => vec![sid_url, legacy_service_url, descriptor_service_url, descriptor_sid_url],
-        }
     };
-
-    let mut urls = Vec::new();
-    for url in candidates {
-        if url == current_url || urls.iter().any(|seen| seen == &url) {
-            continue;
-        }
-        urls.push(url);
-    }
-
-    urls.into_iter()
-        .map(|url| {
+    let candidates = if err.to_lowercase().contains("ora-12505") {
+        [ServiceName, DescriptorServiceName, LegacyServiceName]
+    } else {
+        [Sid, DescriptorSid, LegacyServiceName]
+    };
+    candidates
+        .into_iter()
+        .filter(|variant| *variant != current)
+        .map(|variant| {
             let mut retry = config.clone();
-            retry.oracle_connection_type = None;
-            retry.connection_string = Some(url);
+            retry.oracle_connection_type = Some(variant.as_config_value().to_string());
             retry
         })
         .collect()
+}
+
+/// Applies the OCI (thick) protocol to an Oracle JDBC URL when the connection
+/// selects the OCI driver profile. Thin connections keep the URL unchanged.
+///
+/// OCI reaches the same targets as thin; the TNS form additionally moves its
+/// `TNS_ADMIN` query into the agent-process environment
+/// (`crate::oracle_oci::oracle_oci_launch_env`).
+fn oracle_url_for_profile(config: &ConnectionConfig, url: String) -> String {
+    if !crate::oracle_oci::uses_oracle_oci_profile(config) {
+        return url;
+    }
+    let rewritten = crate::oracle_oci::rewrite_oracle_url_protocol(&url, true);
+    crate::oracle_oci::strip_oracle_tns_admin_query(&rewritten)
 }
 
 fn oracle_jdbc_connection_string(
@@ -443,9 +446,12 @@ fn oracle_jdbc_connection_string(
     if let Some(connection_string) = config.connection_string.as_deref().filter(|value| !value.trim().is_empty()) {
         let connection_string = connection_string.trim();
         if host == config.host && port == config.port {
-            return Ok(connection_string.to_string());
+            return Ok(oracle_url_for_profile(config, connection_string.to_string()));
         }
-        return crate::models::connection::rewrite_jdbc_url_host(connection_string, host, port);
+        return Ok(oracle_url_for_profile(
+            config,
+            crate::models::connection::rewrite_jdbc_url_host(connection_string, host, port)?,
+        ));
     }
 
     let database = database.trim();
@@ -453,20 +459,35 @@ fn oracle_jdbc_connection_string(
         return Ok(String::new());
     }
 
-    Ok(if config.oracle_connection_type.as_deref() == Some("sid") {
-        oracle_sid_jdbc_url(host, port, database)
-    } else {
-        oracle_service_jdbc_url(host, port, database)
-    })
+    let url = match OracleConnectVariant::from_config(config, database).unwrap_or(OracleConnectVariant::ServiceName) {
+        OracleConnectVariant::ServiceName => oracle_service_jdbc_url(host, port, database),
+        OracleConnectVariant::Sid => oracle_sid_jdbc_url(host, port, database),
+        OracleConnectVariant::LegacyServiceName => oracle_legacy_service_jdbc_url(host, port, database),
+        OracleConnectVariant::DescriptorServiceName => oracle_descriptor_jdbc_url(host, port, database, "SERVICE_NAME"),
+        OracleConnectVariant::DescriptorSid => oracle_descriptor_jdbc_url(host, port, database, "SID"),
+    };
+    Ok(oracle_url_for_profile(config, url))
 }
 
+/// Whether Oracle's alternate connection descriptors can plausibly fix this error.
+///
+/// The alternates only rewrite how the *connect descriptor* names the service/SID
+/// (`//host:port/service`, `host:port:SID`, `(DESCRIPTION=...)`); they never change
+/// host, port or route. ORA-12505/ORA-12514 are answered by a listener that is
+/// reachable on host:port, so a wrong service/SID spelling is exactly what they
+/// diagnose. ORA-12541 ("no listener"), timeouts and resets mean the listener was
+/// never reached, so retrying three more descriptor spellings only opens three
+/// more TCP connections that cannot succeed.
+///
+/// That matters beyond wasted time: enterprise zero-trust/security clients in
+/// front of the database run an authorization check for every new connection and
+/// pop a native warning per failed check, so one failed connect used to stack up
+/// to five dialogs (1 initial + 4 alternates) per attempt. Keep the failure to one
+/// connection; ORA-12541 keeps the "try Service Name/SID" hint
+/// (`oracle_error_with_driver_hint`), it just no longer auto-retries.
 fn oracle_listener_error_can_retry(err: &str) -> bool {
     let normalized = err.to_lowercase();
-    normalized.contains("ora-12505")
-        || normalized.contains("ora-12514")
-        || normalized.contains("ora-12541")
-        || normalized.contains("no listener")
-        || err.contains("没有监听程序")
+    normalized.contains("ora-12505") || normalized.contains("ora-12514")
 }
 
 fn oracle_service_jdbc_url(host: &str, port: u16, database: &str) -> String {
@@ -580,28 +601,16 @@ pub fn oracle_alternate_connect_config_labels(configs: &[ConnectionConfig]) -> V
     configs
         .iter()
         .map(|config| {
-            config
-                .connection_string
-                .as_deref()
-                .map(oracle_connection_string_label)
-                .unwrap_or_else(|| config.oracle_connection_type.as_deref().unwrap_or("service_name").to_string())
+            match config.oracle_connection_type.as_deref() {
+                Some("sid") => "SID",
+                Some("descriptor_service_name") => "descriptor service name",
+                Some("descriptor_sid") => "descriptor SID",
+                Some("legacy_service_name") => "legacy service name",
+                _ => "service name",
+            }
+            .to_string()
         })
         .collect()
-}
-
-fn oracle_connection_string_label(connection_string: &str) -> String {
-    let upper = connection_string.to_ascii_uppercase();
-    if upper.contains("(SERVICE_NAME=") {
-        "descriptor service name".to_string()
-    } else if upper.contains("(SID=") {
-        "descriptor SID".to_string()
-    } else if connection_string.starts_with("jdbc:oracle:thin:@//") {
-        "service name".to_string()
-    } else if connection_string.contains(':') && !connection_string.contains('/') {
-        "SID".to_string()
-    } else {
-        "legacy service name".to_string()
-    }
 }
 
 fn sap_hana_jdbc_connection_string(config: &ConnectionConfig, host: &str, port: u16, database: &str) -> String {
@@ -684,6 +693,65 @@ fn normalize_etcd_endpoints(config: &ConnectionConfig, host: &str, port: u16) ->
     format!("{scheme}://{host}:{port}")
 }
 
+/// Apply runtime-only forwarding destinations without rewriting logical TLS peers.
+pub fn with_zookeeper_endpoint_routes(
+    mut params: serde_json::Value,
+    routes: Option<&std::collections::BTreeMap<String, String>>,
+) -> serde_json::Value {
+    if let Some(routes) = routes {
+        params["zookeeper_endpoint_routes"] = serde_json::json!(routes);
+    }
+    params
+}
+
+/// Logical ensemble members, using the same default port and chroot split as the Agent.
+pub fn zookeeper_connection_endpoints(config: &ConnectionConfig) -> Result<Vec<(String, u16)>, String> {
+    let value = normalize_zookeeper_connect_string(config, &config.host, config.port);
+    let value = value.strip_prefix("zookeeper://").unwrap_or(&value);
+    let hosts = value.split('/').next().unwrap_or("");
+    let mut endpoints = Vec::new();
+    for server in hosts.split(',').map(str::trim).filter(|server| !server.is_empty()) {
+        let invalid = || format!("Invalid ZooKeeper endpoint: {server}");
+        let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+            let (host, suffix) = rest.split_once(']').ok_or_else(invalid)?;
+            let port = if suffix.is_empty() {
+                2181
+            } else {
+                suffix.strip_prefix(':').ok_or_else(invalid)?.parse::<u16>().map_err(|_| invalid())?
+            };
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(invalid());
+            }
+            (host.to_owned(), port)
+        } else if server.parse::<std::net::Ipv6Addr>().is_ok() {
+            (server.to_owned(), 2181)
+        } else if let Some((host, port)) = server.split_once(':') {
+            (host.to_owned(), port.parse::<u16>().map_err(|_| invalid())?)
+        } else {
+            (server.to_owned(), 2181)
+        };
+        if host.is_empty() || host.chars().any(char::is_whitespace) || port == 0 {
+            return Err(invalid());
+        }
+        let endpoint = (host, port);
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
+    if endpoints.is_empty() {
+        return Err("ZooKeeper connect string contains no servers".to_owned());
+    }
+    Ok(endpoints)
+}
+
+pub fn zookeeper_endpoint_address(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{}]:{port}", host.trim_matches(['[', ']']))
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn normalize_zookeeper_connect_string(config: &ConnectionConfig, host: &str, port: u16) -> String {
     config
         .connection_string
@@ -691,7 +759,7 @@ fn normalize_zookeeper_connect_string(config: &ConnectionConfig, host: &str, por
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{host}:{port}"))
+        .unwrap_or_else(|| zookeeper_endpoint_address(host, port))
 }
 
 fn normalize_agent_url_params(params: Option<&str>) -> &str {
@@ -758,12 +826,15 @@ fn hive_parameters_use_zookeeper_discovery(source: &str) -> bool {
 mod tests {
     use super::*;
     use crate::models::connection::{
-        default_connect_timeout_secs, default_idle_timeout_secs, default_keepalive_interval_secs,
-        default_query_timeout_secs, default_redis_key_separator,
+        default_connect_timeout_secs, default_idle_disconnect_secs, default_idle_timeout_secs,
+        default_keepalive_interval_secs, default_manual_transaction_timeout_secs, default_query_timeout_secs,
+        default_redis_key_separator,
     };
 
     fn config(db_type: DatabaseType, database: Option<&str>) -> ConnectionConfig {
         ConnectionConfig {
+            oracle_oci_nls_lang: None,
+            oracle_oci_tns_admin: None,
             docs_notes_path: None,
             id: "conn".to_string(),
             name: "Connection".to_string(),
@@ -784,13 +855,20 @@ mod tests {
             visible_schemas: None,
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
+            show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: default_connect_timeout_secs(),
             query_timeout_secs: default_query_timeout_secs(),
+
+            write_timeout_secs: 0,
             idle_timeout_secs: default_idle_timeout_secs(),
+            manual_transaction_timeout_secs: default_manual_transaction_timeout_secs(),
+            idle_disconnect_secs: default_idle_disconnect_secs(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
             ssl: false,
             ca_cert_path: String::new(),
@@ -810,6 +888,7 @@ mod tests {
             redis_scan_page_size: None,
             redis_database_aliases: Default::default(),
             redis_key_templates: Vec::new(),
+            redis_key_filter: None,
             redis_key_grouping: None,
             etcd_endpoints: String::new(),
             gbase_server: String::new(),
@@ -826,7 +905,43 @@ mod tests {
             read_only: false,
             is_production: false,
             production_databases: vec![],
+            production_badge_scope: None,
+            watermark: None,
             database_info: None,
+        }
+    }
+
+    #[test]
+    fn zookeeper_routes_preserve_full_logical_ensemble_and_namespace() {
+        let mut cfg = config(DatabaseType::ZooKeeper, None);
+        cfg.connection_string = Some("zookeeper:// zk1, [2001:db8::1]:2281,zk3:2182/app".into());
+        let endpoints = super::zookeeper_connection_endpoints(&cfg).unwrap();
+        assert_eq!(endpoints, vec![("zk1".into(), 2181), ("2001:db8::1".into(), 2281), ("zk3".into(), 2182)]);
+        let routes = std::collections::BTreeMap::from([
+            ("zk1:2181".into(), "127.0.0.1:31001".into()),
+            ("[2001:db8::1]:2281".into(), "127.0.0.1:31002".into()),
+            ("zk3:2182".into(), "127.0.0.1:31003".into()),
+        ]);
+        let params =
+            super::with_zookeeper_endpoint_routes(agent_connect_params(&cfg, "zk1", 2181, "").unwrap(), Some(&routes));
+        assert_eq!(params["zookeeper_connect_string"], cfg.connection_string.unwrap());
+        assert_eq!(params["zookeeper_endpoint_routes"], serde_json::json!(routes));
+    }
+
+    #[test]
+    fn zookeeper_endpoint_parser_handles_empty_string_ipv6_and_rejects_bad_ports() {
+        let mut cfg = config(DatabaseType::ZooKeeper, None);
+        cfg.host = "2001:db8::2".into();
+        cfg.port = 2281;
+        assert_eq!(super::zookeeper_connection_endpoints(&cfg).unwrap(), vec![("2001:db8::2".into(), 2281)]);
+        cfg.connection_string = Some("[::1], ::2, zk1,zk1:2181/root".into());
+        assert_eq!(
+            super::zookeeper_connection_endpoints(&cfg).unwrap(),
+            vec![("::1".into(), 2181), ("::2".into(), 2181), ("zk1".into(), 2181)]
+        );
+        for value in ["/app", "zk:0", "zk:65536", "zk:bad", "[bad]:2181"] {
+            cfg.connection_string = Some(value.into());
+            assert!(super::zookeeper_connection_endpoints(&cfg).is_err(), "{value}");
         }
     }
 
@@ -848,6 +963,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(params["sessionRole"], "metadata");
+    }
+
+    #[test]
+    fn sqlserver_agent_connect_params_split_the_connection_init_script() {
+        let mut cfg = config(DatabaseType::SqlServer, Some("master"));
+        cfg.init_script = Some("SET ARITHABORT ON;\nSET ANSI_NULLS ON;\nGO\nSET NOCOUNT ON;".to_string());
+
+        let params = agent_connect_params(&cfg, "127.0.0.1", 1433, "master").unwrap();
+
+        assert_eq!(
+            params["init_batches"],
+            serde_json::json!(["SET ARITHABORT ON;\nSET ANSI_NULLS ON;", "SET NOCOUNT ON;"])
+        );
+    }
+
+    #[test]
+    fn non_sqlserver_agent_connect_params_do_not_receive_init_batches() {
+        let mut cfg = config(DatabaseType::Mysql, Some("app"));
+        cfg.init_script = Some("SET time_zone = '+08:00';".to_string());
+
+        let params = agent_connect_params(&cfg, "127.0.0.1", 3306, "app").unwrap();
+
+        assert_eq!(params["init_batches"], serde_json::json!([]));
     }
 
     #[test]
@@ -885,6 +1023,60 @@ mod tests {
 
             assert_eq!(params["database"], "ORCL");
             assert_eq!(params["connection_string"], expected_url);
+        }
+    }
+
+    #[test]
+    fn oracle_oci_profile_builds_oci8_urls_for_service_and_sid() {
+        for (mode, expected_url) in [
+            ("service_name", "jdbc:oracle:oci8:@//oracle.example.com:1521/ORCLPDB1"),
+            ("sid", "jdbc:oracle:oci8:@oracle.example.com:1521:ORCLPDB1"),
+        ] {
+            let mut cfg = config(DatabaseType::Oracle, Some("ORCLPDB1"));
+            cfg.driver_profile = Some(crate::oracle_oci::ORACLE_OCI_DRIVER_PROFILE.to_string());
+            cfg.oracle_connection_type = Some(mode.to_string());
+
+            let params = agent_connect_params(&cfg, "oracle.example.com", 1521, "ORCLPDB1").unwrap();
+
+            assert_eq!(params["connection_string"], expected_url);
+        }
+    }
+
+    #[test]
+    fn oracle_oci_profile_rewrites_tns_urls_and_strips_the_admin_query() {
+        let mut cfg = config(DatabaseType::Oracle, None);
+        cfg.driver_profile = Some(crate::oracle_oci::ORACLE_OCI_DRIVER_PROFILE.to_string());
+        cfg.connection_string = Some("jdbc:oracle:oci8:@ORCLPDB1?TNS_ADMIN=C%3A%5Coracle%5Cwallets".to_string());
+
+        // 主机与端口沿用连接自身：TNS 别名 URL 不参与主机改写（别名没有 host）。
+        let params = agent_connect_params(&cfg, &cfg.host.clone(), cfg.port, "").unwrap();
+
+        assert_eq!(params["connection_string"], "jdbc:oracle:oci8:@ORCLPDB1");
+    }
+
+    #[test]
+    fn oracle_thin_profile_keeps_the_thin_protocol() {
+        let mut cfg = config(DatabaseType::Oracle, Some("ORCLPDB1"));
+        cfg.oracle_connection_type = Some("service_name".to_string());
+
+        let params = agent_connect_params(&cfg, "oracle.example.com", 1521, "ORCLPDB1").unwrap();
+
+        assert_eq!(params["connection_string"], "jdbc:oracle:thin:@//oracle.example.com:1521/ORCLPDB1");
+    }
+
+    #[test]
+    fn oracle_oci_alternate_connect_configs_stay_on_the_oci_protocol() {
+        let mut cfg = config(DatabaseType::Oracle, Some("ORCLPDB1"));
+        cfg.driver_profile = Some(crate::oracle_oci::ORACLE_OCI_DRIVER_PROFILE.to_string());
+        cfg.oracle_connection_type = Some("service_name".to_string());
+
+        let alternates =
+            oracle_alternate_connect_configs(&cfg, "ORA-12514: listener does not currently know of service");
+
+        assert!(!alternates.is_empty());
+        for alternate in &alternates {
+            let params = agent_connect_params(alternate, "oracle.example.com", 1521, "ORCLPDB1").unwrap();
+            assert!(params["connection_string"].as_str().unwrap().starts_with("jdbc:oracle:oci8:@"));
         }
     }
 
@@ -1317,6 +1509,18 @@ mod tests {
     }
 
     #[test]
+    fn oracle_fallback_uses_default_service_when_database_is_omitted() {
+        let cfg = config(DatabaseType::Oracle, None);
+        let retry = oracle_alternate_connect_config(&cfg, "ORA-12514: listener does not know service").unwrap();
+        let database = retry.effective_database().unwrap();
+        assert_eq!(database, "ORCL");
+        assert_eq!(
+            agent_connect_params(&retry, "127.0.0.1", 1521, database).unwrap()["connection_string"],
+            "jdbc:oracle:thin:@127.0.0.1:1521:ORCL"
+        );
+    }
+
+    #[test]
     fn oracle_listener_errors_can_switch_descriptor() {
         let mut cfg = config(DatabaseType::Oracle, Some("ORCL"));
         cfg.driver_profile = Some("oracle".to_string());
@@ -1324,9 +1528,16 @@ mod tests {
 
         let retry = oracle_alternate_connect_config(&cfg, "ORA-12514: listener does not know service").unwrap();
 
-        assert_eq!(retry.connection_string.as_deref(), Some("jdbc:oracle:thin:@127.0.0.1:3306:ORCL"));
+        assert_eq!(retry.oracle_connection_type.as_deref(), Some("sid"));
+        assert!(retry.connection_string.is_none());
+        assert_eq!(
+            agent_connect_params(&retry, "127.0.0.1", 3306, "ORCL").unwrap()["connection_string"],
+            "jdbc:oracle:thin:@127.0.0.1:3306:ORCL"
+        );
         assert!(oracle_alternate_connect_config(&retry, "ORA-01017: invalid username/password").is_none());
-        assert!(oracle_alternate_connect_config(&cfg, "ORA-12541: TNS:no listener").is_some());
+        // ORA-12541 is TCP-level: the listener was never reached, so a descriptor
+        // spelling change cannot help and only opens more connections/dialogs.
+        assert!(oracle_alternate_connect_config(&cfg, "ORA-12541: TNS:no listener").is_none());
     }
 
     #[test]
@@ -1340,25 +1551,35 @@ mod tests {
     }
 
     #[test]
-    fn oracle_no_listener_errors_try_common_jdbc_url_variants() {
+    fn oracle_no_listener_errors_do_not_fan_out_into_extra_connections() {
+        // ORA-12541 / "no listener" means host:port was never reached. Rewriting only
+        // the CONNECT_DATA spelling cannot fix reachability, and every alternate is a
+        // brand-new TCP connection — i.e. another authorization popup in front of an
+        // enterprise zero-trust/security client. One failure must stay one connection.
         let mut cfg = config(DatabaseType::Oracle, Some("ORCL"));
         cfg.host = "oracle.example.com".to_string();
         cfg.port = 1521;
         cfg.driver_profile = Some("oracle".to_string());
         cfg.oracle_connection_type = Some("service_name".to_string());
 
-        let retries = oracle_alternate_connect_configs(&cfg, "ORA-12541: TNS:no listener");
-        let urls: Vec<_> = retries.iter().filter_map(|retry| retry.connection_string.as_deref()).collect();
+        assert!(oracle_alternate_connect_configs(&cfg, "ORA-12541: TNS:no listener").is_empty());
+        assert!(oracle_alternate_connect_configs(&cfg, "ORA-12541: TNS:no listener\n没有监听程序").is_empty());
+        assert!(oracle_alternate_connect_config(&cfg, "ORA-12541: TNS:no listener").is_none());
+        // The actionable hint survives, it just no longer auto-retries.
+        assert!(oracle_error_with_driver_hint(&cfg, "ORA-12541: TNS:no listener").contains("Service Name"));
 
-        assert_eq!(
-            urls,
-            vec![
-                "jdbc:oracle:thin:@oracle.example.com:1521:ORCL",
-                "jdbc:oracle:thin:@oracle.example.com:1521/ORCL",
-                "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=oracle.example.com)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCL)))",
-                "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=oracle.example.com)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))",
-            ]
-        );
+        // Listener-answered errors keep their single-purpose alternates: those arrive
+        // after a successful TCP handshake, so the descriptor really can be the fix.
+        let listener_answered = oracle_alternate_connect_configs(&cfg, "ORA-12514: no service");
+        let requests: Vec<_> = listener_answered
+            .iter()
+            .map(|retry| agent_connect_params(retry, "127.0.0.1", 11521, "ORCL").unwrap()["connection_string"].clone())
+            .collect();
+        assert_eq!(requests, serde_json::json!([
+            "jdbc:oracle:thin:@127.0.0.1:11521:ORCL",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=11521))(CONNECT_DATA=(SID=ORCL)))",
+            "jdbc:oracle:thin:@127.0.0.1:11521/ORCL",
+        ]).as_array().unwrap().as_slice());
     }
 
     #[test]

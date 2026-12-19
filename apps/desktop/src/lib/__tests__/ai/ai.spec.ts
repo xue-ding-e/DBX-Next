@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { buildAgentRequest, buildSystemPrompt, buildUserPrompt, runAgentStream, type AiContext } from "@/lib/ai/ai";
+import { buildAgentRequest, buildSystemPrompt, buildUserPrompt, runAgentStream, type AiContext, type AiRequestInput } from "@/lib/ai/ai";
 import * as api from "@/lib/backend/api";
 import { setLocale } from "@/i18n";
 
@@ -48,6 +48,29 @@ describe("AI SQL dialect prompt", () => {
   // English-string assertions are deterministic regardless of the host OS locale.
   beforeAll(async () => {
     await setLocale("en");
+  });
+
+  // The skill tools ship with the listing, so the flag and the listing must
+  // travel together (ADR Decision 10); a send without a listing must not turn
+  // them on.
+  it("forwards the skill-listing flag only when the listing is sent", async () => {
+    const stream = vi.spyOn(api, "aiAgentStream").mockResolvedValue("done");
+    try {
+      const input: AiRequestInput = {
+        config: { provider: "openai", apiKey: "test", apiUrl: "https://example.invalid", model: "model" },
+        action: "general",
+        mode: "agent",
+        instruction: "Use the skill",
+        context: context(),
+      };
+      await runAgentStream({ ...input, allowSkills: true }, [], () => {}, "skill-run");
+      expect(stream.mock.calls[0][15]).toBe(true);
+
+      await runAgentStream(input, [], () => {}, "plain-run");
+      expect(stream.mock.calls[1][15]).toBe(false);
+    } finally {
+      stream.mockRestore();
+    }
   });
 
   it("pins identifier quoting to the active database type", () => {
@@ -313,17 +336,28 @@ describe("AI SQL dialect prompt", () => {
     expect(prompt).toContain("chart-json");
     expect(prompt).toContain("at most one chart per reply");
     expect(prompt).toContain('"version":1,"type":"line"');
-    expect(prompt).toContain('"version":1,"type":"pie"');
     expect(prompt).toContain('"xAxis":{"values":["Jan","Feb","Mar"]}');
     expect(prompt).toContain("grounded in actual available data");
     expect(prompt).toContain("Do not emit ```html code blocks unless the user explicitly asks for them.");
+  });
+
+  it("lists every supported chart type and gives examples for the two unfamiliar shapes", () => {
+    const prompt = buildSystemPrompt("generate", context(), "ask");
+    // The vocabulary line carries the types whose payload is a smaller variation
+    // on an existing shape; the examples cover the two genuinely new shapes.
+    for (const type of ["line/bar", "pictorialBar", "pie/funnel", "scatter", "heatmap"]) {
+      expect(prompt).toContain(type);
+    }
+    expect(prompt).toContain("marks:[{name,value}]");
+    expect(prompt).toContain('"version":1,"type":"scatter"');
+    expect(prompt).toContain('"version":1,"type":"heatmap"');
   });
 
   it("injects the rich-content chart protocol into the vector database system prompt", () => {
     const prompt = buildSystemPrompt("general", context({ databaseType: "qdrant", connectionName: "Qdrant", database: "vec" }), "ask");
     expect(prompt).toContain("chart-json");
     expect(prompt).toContain("at most one chart per reply");
-    expect(prompt).toContain('"version":1,"type":"pie"');
+    expect(prompt).toContain('"version":1,"type":"scatter"');
     expect(prompt).toContain("Do not emit ```html code blocks unless the user explicitly asks for them.");
   });
 
@@ -334,13 +368,14 @@ describe("AI SQL dialect prompt", () => {
       expect(normal).toContain("chart-json");
       expect(normal).toContain("一条回复最多一个");
       expect(normal).toContain('"version":1,"type":"line"');
+      expect(normal).toContain('"version":1,"type":"heatmap"');
       expect(normal).toContain("不得编造");
       expect(normal).toContain("不要输出 ```html 代码块，除非用户明确要求");
 
       const vector = buildSystemPrompt("general", context({ databaseType: "milvus", connectionName: "Milvus", database: "vec" }), "ask");
       expect(vector).toContain("chart-json");
       expect(vector).toContain("一条回复最多一个");
-      expect(vector).toContain('"version":1,"type":"pie"');
+      expect(vector).toContain('"version":1,"type":"scatter"');
       expect(vector).toContain("不要输出 ```html 代码块，除非用户明确要求");
     } finally {
       await setLocale("en");

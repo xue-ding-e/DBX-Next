@@ -235,6 +235,7 @@ impl<R: tauri::Runtime> AiAgentEventBatcher<R> {
 struct AiStreamChunkBatch {
     delta: String,
     reasoning: Option<String>,
+    finish_reason: Option<String>,
     last_emit: Option<std::time::Instant>,
 }
 
@@ -266,8 +267,12 @@ impl<R: tauri::Runtime> AiStreamChunkBatcher<R> {
 
     fn handle(&self, mut chunk: AiStreamChunk) {
         let mut batch = self.lock_batch();
+        if let Some(reason) = chunk.finish_reason.take() {
+            batch.finish_reason = Some(reason);
+        }
         if chunk.done {
             self.flush_locked(&mut batch);
+            chunk.finish_reason = batch.finish_reason.take();
             self.emit_chunk(chunk);
             return;
         }
@@ -300,6 +305,7 @@ impl<R: tauri::Runtime> AiStreamChunkBatcher<R> {
                 session_id: self.session_id.clone(),
                 delta: std::mem::take(&mut batch.delta),
                 reasoning_delta: batch.reasoning.take(),
+                finish_reason: None,
                 done: false,
             });
         }
@@ -372,6 +378,13 @@ pub async fn ai_agent_stream(
     confirmed_database: Option<String>,
     confirmed_schema: Option<String>,
     selected_databases: Option<Vec<String>>,
+    // Set by the frontend exactly when this send carries a skill listing; the
+    // agent loop appends the skill tools only then (ADR Decision 10).
+    allow_skills: Option<bool>,
+    // Plugin connections the user attached to this conversation. Absent means
+    // "nothing attached": opening a plugin connection is not consent, so the
+    // agent gets no plugin tools.
+    plugin_connection_ids: Option<Vec<String>>,
 ) -> Result<String, String> {
     let mut request = resolve_cli_provider_request(request);
     merge_global_max_retries(
@@ -427,6 +440,7 @@ pub async fn ai_agent_stream(
         connection_id,
         database,
         selected_databases: selected_databases.unwrap_or_default(),
+        plugin_connection_ids: plugin_connection_ids.unwrap_or_default(),
         schema,
         db_type: parsed_db_type,
         cli_mcp_server_command,
@@ -435,6 +449,7 @@ pub async fn ai_agent_stream(
         prompt_cache_key: request.prompt_cache_key.clone(),
         session_id: Some(session_id.clone()),
         host_runtime: Some(tokio::runtime::Handle::current()),
+        allow_skills: allow_skills.unwrap_or(false),
     };
     let is_agent_mode = mode.as_deref() == Some("agent");
 
@@ -472,7 +487,22 @@ fn resolve_cli_provider_config(mut config: AiConfig) -> AiConfig {
         AiProvider::CodexCli => (&mut config.codex_cli_path, "codex"),
         AiProvider::ClaudeCodeCli => (&mut config.claude_code_cli_path, "claude"),
         AiProvider::PiAgentCli => (&mut config.pi_agent_cli_path, "pi"),
-        AiProvider::OpenCodeCli => (&mut config.opencode_cli_path, "opencode"),
+        AiProvider::OpenCodeCli => {
+            let default_cmd = if matches!(config.opencode_cli_version.as_deref(), Some("v2" | "2")) {
+                if super::mcp::locate_command("opencode2").is_some() {
+                    "opencode2"
+                } else {
+                    "opencode"
+                }
+            } else if super::mcp::locate_command("opencode").is_none()
+                && super::mcp::locate_command("opencode2").is_some()
+            {
+                "opencode2"
+            } else {
+                "opencode"
+            };
+            (&mut config.opencode_cli_path, default_cmd)
+        }
         AiProvider::CursorCli => (&mut config.cursor_cli_path, "agent"),
         AiProvider::GrokCli => (&mut config.grok_cli_path, "grok"),
         AiProvider::CodeBuddyCli => (&mut config.codebuddy_cli_path, "codebuddy"),
@@ -498,6 +528,31 @@ fn is_explicit_cli_path(command: &str) -> bool {
 #[tauri::command]
 pub async fn save_ai_conversation(state: State<'_, Arc<AppState>>, conversation: AiConversation) -> Result<(), String> {
     state.storage.save_ai_conversation(&conversation).await
+}
+
+/// Patches only the plugin attachment list; used by attachment toggles and the
+/// stale-snapshot repair so an older transcript is never re-written.
+#[tauri::command]
+pub async fn update_ai_conversation_plugin_connections(
+    state: State<'_, Arc<AppState>>,
+    conversation_id: String,
+    plugin_connection_ids: Vec<String>,
+) -> Result<(), String> {
+    state.storage.update_ai_conversation_plugin_connection_ids(&conversation_id, &plugin_connection_ids).await
+}
+
+/// Column-only pin write (#14226). Deliberately separate from
+/// `save_ai_conversation`: a pin toggle must never rewrite the transcript.
+/// Returns `false` when the conversation no longer exists, so the UI can drop
+/// its stale row instead of confirming a pin that never reached disk.
+#[tauri::command]
+pub async fn save_ai_conversation_pin(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    pinned: bool,
+    pinned_at: Option<String>,
+) -> Result<bool, String> {
+    state.storage.save_ai_conversation_pin(&id, pinned, pinned_at).await
 }
 
 #[tauri::command]
@@ -642,6 +697,7 @@ mod tests {
             session_id: "session-2".to_string(),
             delta: "a".to_string(),
             reasoning_delta: None,
+            finish_reason: None,
             done: false,
         });
         // Held within the interval …
@@ -649,6 +705,7 @@ mod tests {
             session_id: "session-2".to_string(),
             delta: "b".to_string(),
             reasoning_delta: Some("r".to_string()),
+            finish_reason: None,
             done: false,
         });
         // … and flushed in order before the terminal chunk is forwarded.
@@ -656,6 +713,7 @@ mod tests {
             session_id: "session-2".to_string(),
             delta: String::new(),
             reasoning_delta: None,
+            finish_reason: None,
             done: true,
         });
 
@@ -726,6 +784,7 @@ mod tests {
             pi_agent_cli_env: Default::default(),
             opencode_cli_path: None,
             opencode_cli_env: Default::default(),
+            opencode_cli_version: None,
             cursor_cli_path: None,
             cursor_cli_env: Default::default(),
             grok_cli_path: None,

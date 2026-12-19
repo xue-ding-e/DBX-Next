@@ -1,4 +1,5 @@
 import { useConnectionStore } from "@/stores/connectionStore";
+import { mysqlDataCharsetEnabled } from "@/lib/connection/mysqlDataCharset";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { hexToRgba } from "@/lib/common/color";
 import { isLegacyWebView } from "@/lib/ui/legacyWebView";
@@ -12,7 +13,9 @@ import { sqlTextFingerprint } from "@/lib/sql/sqlTextFingerprint";
 import { isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import type { SqlErrorPosition } from "@/lib/backend/errorUtils";
 import { queryResultSourceNameParts } from "@/lib/sql/queryResultSource";
+import { normalizeExternalSqlPath } from "@/lib/sql/sqlFileOpen";
 import type { BatchSqlExecution, ConnectionConfig, DatabaseType, QueryResult, QueryResultRun, QueryTab } from "@/types/database";
+import type { ConnectionTabTitleFormat, ResultTabNamingMode } from "@/stores/settingsStore";
 
 type Translate = (key: string, params?: Record<string, unknown>) => string;
 export type OutputView = "result" | "summary" | "explain" | "chart";
@@ -25,9 +28,33 @@ function tableCommentTooltipValue(comment: string | null | undefined): string | 
   return characters.length <= TABLE_COMMENT_TOOLTIP_MAX_LENGTH ? normalized : `${characters.slice(0, TABLE_COMMENT_TOOLTIP_MAX_LENGTH - 1).join("")}…`;
 }
 
+function connectionUsername(connection: ConnectionConfig | undefined): string {
+  const direct = connection?.username?.trim();
+  if (direct) return direct;
+  const externalAuth = (connection?.external_config as { auth?: { username?: unknown } } | undefined)?.auth;
+  if (typeof externalAuth?.username === "string") {
+    const externalUsername = externalAuth.username.trim();
+    if (externalUsername) return externalUsername;
+  }
+  return "";
+}
+
+/**
+ * Formats the connection label shown on database connection tabs according to
+ * `connectionTabTitleFormat`. Connections without a username (e.g. SQLite or
+ * password-only Redis) gracefully fall back to the connection name.
+ */
+export function formatConnectionDisplayName(connection: ConnectionConfig | undefined, fallbackName: string, format: ConnectionTabTitleFormat = useSettingsStore().editorSettings.connectionTabTitleFormat): string {
+  const name = connection?.name || fallbackName;
+  if (format !== "user-at-connection") return name;
+  const username = connectionUsername(connection);
+  if (!username || name.startsWith(`${username}@`)) return name;
+  return `${username}@${name}`;
+}
+
 export function connectionDisplayName(connectionId: string): string {
   const connectionStore = useConnectionStore();
-  return connectionStore.getConfig(connectionId)?.name || connectionId;
+  return formatConnectionDisplayName(connectionStore.getConfig(connectionId), connectionId);
 }
 
 export function connectionGroupDisplayName(connectionId: string, t: Translate): string | undefined {
@@ -74,7 +101,8 @@ export function tabConnectionColor(connectionId: string): string {
 
 export function isConnectionReadonly(connectionId: string): boolean {
   const connectionStore = useConnectionStore();
-  return connectionStore.getConfig(connectionId)?.read_only ?? false;
+  const connection = connectionStore.getConfig(connectionId);
+  return mysqlDataCharsetEnabled(connection) || connection?.read_only === true;
 }
 
 function jdbcTargetLabel(connection: ConnectionConfig): string {
@@ -114,25 +142,120 @@ export function isEventObjectBrowserTab(tab: QueryTab): boolean {
 }
 
 /**
+ * Longest custom suffix accepted by the tab suffix editor.
+ *
+ * The suffix keeps its full width until the whole title area is used up: the
+ * title shortens first, and only then does the suffix itself end in an ellipsis.
+ * 8 characters fit completely in every `tabMaxWidth` preset from 240px up, even
+ * with pin and read-only controls; the narrowest presets may ellipsize it, and the
+ * tab tooltip always shows the full text.
+ */
+export const TAB_TITLE_SUFFIX_MAX_LENGTH = 8;
+
+/** A tab label split so the suffix can be rendered without being truncated. */
+export interface TabTitleParts {
+  base: string;
+  suffix: string;
+}
+
+export function joinTabTitleParts(parts: TabTitleParts): string {
+  return parts.suffix ? `${parts.base} ${parts.suffix}` : parts.base;
+}
+
+/**
  * Display titles for a whole tab list.
  *
  * Tabs whose plain title collides (most obviously several query tabs on the
  * same connection and database, which all render `connection@database`) get a
  * 1-based numeric suffix so the strip stays readable. The first tab keeps no
  * suffix when its title is unique, so single-tab windows look exactly as
- * before.
+ * before. A tab with a user-chosen `titleSuffix` shows that instead of a number.
  *
  * 编号不在这里计算，而是由 `syncTabTitleNumbers` 一次性写进标签（见该函数）：渲染
  * 函数只看标签上已有的编号，这样关闭一个重名标签不会让后面的标签被重新编号
- * （#9938）。未分配编号的标签按原样显示。
+ * （#9938）。未分配编号的标签按原样显示。编号同时也是「该标签参与重名」的标记，
+ * 具体显示成序号还是连接名由 `duplicateTabTitleMode` 决定。
  */
 export function tabDisplayTitles(tabs: QueryTab[], t: Translate): Map<string, string> {
   const titles = new Map<string, string>();
-  for (const tab of tabs) {
-    const title = tabDisplayTitle(tab, t);
-    titles.set(tab.id, tabTitleNumber(tab, title) !== undefined ? `${title} ${tabTitleNumber(tab, title)}` : title);
-  }
+  for (const [id, parts] of tabDisplayTitleParts(tabs, t)) titles.set(id, joinTabTitleParts(parts));
   return titles;
+}
+
+/**
+ * Same labels as `tabDisplayTitles`, split into the title and its suffix so the
+ * tab strip can truncate the title while always showing the suffix in full.
+ */
+export function tabDisplayTitleParts(tabs: QueryTab[], t: Translate): Map<string, TabTitleParts> {
+  const parts = new Map<string, TabTitleParts>();
+  const connectionNameIds = connectionNameSuffixTabIds(tabs, t);
+  for (const tab of tabs) {
+    const base = tabDisplayTitle(tab, t);
+    parts.set(tab.id, { base, suffix: tabTitleSuffix(tab, base, connectionNameIds.has(tab.id)) });
+  }
+  return parts;
+}
+
+function customTitleSuffix(tab: QueryTab): string | undefined {
+  return tab.titleSuffix?.trim() || undefined;
+}
+
+/**
+ * 在「对象名 + 连接名」策略下，挑出真正可以用连接名当后缀的标签。
+ *
+ * `syncTabTitleNumbers` 已经把「参与重名分组」记录在 `titleNumber` 上，这里只决定
+ * 这个标记最终渲染成序号还是连接名，不在渲染路径里写标签状态。按整组判定，保证
+ * 同一组不会混用两种后缀：
+ * 1. 组内每个标签必须属于不同连接，否则连接名本身也重复，仍然区分不了；
+ * 2. 组内标题不能已经带连接名（query 页签的完整标题就是 `连接名@数据库`，再加
+ *    一次会变成 `prod@app prod`），这种情况保持序号。
+ * 任一条件不满足就整组退回序号；序号策略下直接返回空集合，历史行为完全不变。
+ */
+function connectionNameSuffixTabIds(tabs: QueryTab[], t: Translate): Set<string> {
+  const ids = new Set<string>();
+  if (useSettingsStore().editorSettings.duplicateTabTitleMode !== "connection") return ids;
+
+  const groups = new Map<string, { tab: QueryTab; base: string }[]>();
+  for (const tab of tabs) {
+    const base = tabDisplayTitle(tab, t);
+    const key = `${tab.mode || "query"}\u0000${base}`;
+    const group = groups.get(key);
+    if (group) group.push({ tab, base });
+    else groups.set(key, [{ tab, base }]);
+  }
+
+  for (const group of groups.values()) {
+    const candidates = group.filter(({ tab, base }) => !customTitleSuffix(tab) && tabTitleNumber(tab, base) !== undefined);
+    if (candidates.length === 0) continue;
+    const names = candidates.map(({ tab }) => connectionDisplayName(tab.connectionId));
+    if (new Set(names).size !== names.length) continue;
+    if (names.some((name, index) => candidates[index]!.base.includes(name))) continue;
+    for (const { tab } of candidates) ids.add(tab.id);
+  }
+  return ids;
+}
+
+/** The suffix a tab currently shows: its custom one, else the automatic disambiguator. */
+function tabTitleSuffix(tab: QueryTab, title: string, useConnectionName = false): string {
+  const custom = customTitleSuffix(tab);
+  if (custom) return custom;
+  const number = tabTitleNumber(tab, title);
+  if (number === undefined) return "";
+  return useConnectionName ? connectionDisplayName(tab.connectionId) : String(number);
+}
+
+/**
+ * Finds another open tab that would show exactly the same label as `target`
+ * once `suffix` is applied to it — same title and same suffix, whether the other
+ * tab's suffix is custom, a connection name or an automatic number.
+ */
+export function findTabWithSameTitleSuffix(tabs: QueryTab[], target: QueryTab, suffix: string, t: Translate): QueryTab | undefined {
+  const wanted = suffix.trim();
+  if (!wanted) return undefined;
+  const base = tabDisplayTitle(target, t);
+  const targetMode = target.mode || "query";
+  const connectionNameIds = connectionNameSuffixTabIds(tabs, t);
+  return tabs.find((tab) => tab.id !== target.id && (tab.mode || "query") === targetMode && tabDisplayTitle(tab, t) === base && tabTitleSuffix(tab, base, connectionNameIds.has(tab.id)) === wanted);
 }
 
 function tabTitleNumber(tab: QueryTab, title: string): number | undefined {
@@ -152,20 +275,40 @@ function tabTitleNumber(tab: QueryTab, title: string): number | undefined {
  * stays unsuffixed, which keeps single-tab windows unchanged, while a tab that
  * carries a number keeps it until it is closed.
  *
+ * Tabs with a custom `titleSuffix` are skipped: they show that suffix instead of a
+ * number and do not count towards the numbered group.
+ *
  * Callers own the tab list, so this runs from the store whenever the list or
  * any contributing title changes — never from a render/computed path.
  */
 export function syncTabTitleNumbers(tabs: QueryTab[], t: Translate): void {
   const groups = new Map<string, QueryTab[]>();
+  // Custom suffixes already shown under each title, so a freshly minted number
+  // never lands on a label another tab has claimed (e.g. a custom suffix "2").
+  const customSuffixes = new Map<string, Set<string>>();
   for (const tab of tabs) {
     if (isPreviewTab(tab)) continue;
     const title = tabDisplayTitle(tab, t);
-    const group = groups.get(title);
+    const groupKey = `${tab.mode || "query"}\u0000${title}`;
+    const custom = customTitleSuffix(tab);
+    if (custom) {
+      // A custom suffix replaces the number, so the tab leaves the numbering
+      // pool. Dropping its old number means clearing the suffix later mints a
+      // fresh one instead of resurrecting a stale value.
+      tab.titleNumber = undefined;
+      tab.titleNumberKey = undefined;
+      const used = customSuffixes.get(groupKey);
+      if (used) used.add(custom);
+      else customSuffixes.set(groupKey, new Set([custom]));
+      continue;
+    }
+    const group = groups.get(groupKey);
     if (group) group.push(tab);
-    else groups.set(title, [tab]);
+    else groups.set(groupKey, [tab]);
   }
 
-  for (const [title, group] of groups) {
+  for (const [groupKey, group] of groups) {
+    const title = groupKey.slice(groupKey.indexOf("\u0000") + 1);
     const numbered = group.filter((tab) => tabTitleNumber(tab, title) !== undefined);
     if (group.length < 2 && numbered.length === 0) {
       // A lone, never-numbered tab shows its plain title; drop a number that a
@@ -181,6 +324,7 @@ export function syncTabTitleNumbers(tabs: QueryTab[], t: Translate): void {
     let next = numbered.reduce((highest, tab) => Math.max(highest, tab.titleNumber ?? 0), 0) + 1;
     for (const tab of group) {
       if (tabTitleNumber(tab, title) !== undefined) continue;
+      while (customSuffixes.get(groupKey)?.has(String(next))) next += 1;
       tab.titleNumber = next;
       tab.titleNumberKey = title;
       next += 1;
@@ -194,18 +338,37 @@ export function tabDisplayTitle(tab: QueryTab, t: Translate): string {
   const compact = settingsStore.editorSettings.compactTabTitle;
   if (isPreviewTab(tab)) return tab.title;
   if (useConnectionStore().getConfig(tab.connectionId)?.db_type === "redis") {
+    // Redis query tabs normally identify their logical database (db0/db1), but a
+    // saved SQL file or external SQL file is a document: show its file title
+    // instead, otherwise every Redis file tab looks like the same database.
+    if (!tab.isDefaultQuery && (tab.savedSqlId || tab.externalSqlPath) && tab.title.trim()) return tab.title;
     return tab.database ? database : connectionDisplayName(tab.connectionId);
   }
   if (tab.mode === "data" && tab.tableMeta?.tableName) {
     if (compact) return tab.tableMeta.tableName;
-    const suffix = tab.tableMeta.schema && tab.tableMeta.schema !== tab.database ? `@${database}.${tab.tableMeta.schema}` : `@${database}`;
+    const schema = tab.tableMeta.schema || tab.schema;
+    const suffix = schema && schema !== tab.database ? `@${database}.${schema}` : `@${database}`;
     return `${tab.tableMeta.tableName}${suffix}`;
   }
   if (tab.mode === "query") {
     const title = queryTitle(tab);
+    const source = tab.objectSource ?? tab.sourceLoad?.request;
+    if (settingsStore.editorSettings.hideProcedureTabSignatures && source?.objectType === "PROCEDURE" && source.signature) {
+      const sourceTitle = `Source - ${source.name}`;
+      if (title === `${sourceTitle}(${source.signature})`) return sourceTitle;
+    }
     if (title) return title;
     if (compact) return connectionDisplayName(tab.connectionId);
-    return `${connectionDisplayName(tab.connectionId)}@${database}`;
+    const hasDatabase = Boolean(tab.database?.trim());
+    const schema = tab.schema?.trim();
+    let scope = database;
+    if (schema && schema !== tab.database) {
+      scope = hasDatabase ? `${database}.${schema}` : schema;
+    }
+    if (tab.catalog?.trim()) {
+      scope = `${tab.catalog.trim()}.${scope}`;
+    }
+    return `${connectionDisplayName(tab.connectionId)}@${scope}`;
   }
   if (tab.mode === "mongo" && tab.sql) {
     if (compact) return tab.sql;
@@ -286,6 +449,11 @@ export function tabDisplayTitle(tab: QueryTab, t: Translate): string {
     if (compact) return t("tabs.users");
     return `${t("tabs.users")}@${connectionDisplayName(tab.connectionId)}`;
   }
+  if (tab.mode === "database-search") {
+    const scope = tab.schema ? `${database}.${tab.schema}` : database;
+    if (compact) return t("databaseSearch.title");
+    return `${t("databaseSearch.title")}@${scope}`;
+  }
   return tab.title;
 }
 
@@ -301,9 +469,16 @@ export function tabTooltipLines(tab: QueryTab, t: Translate): { label: string; v
     ...(groupName ? [{ label: t("tabs.tooltipGroup"), value: groupName }] : []),
     ...(showDatabase ? [{ label: t("tabs.tooltipDatabase"), value: databaseDisplayNameForTab(tab.connectionId, database, t) }] : []),
   ];
+  const schema = tab.schema?.trim() || (tab.mode === "objects" ? tab.objectBrowser?.schema?.trim() : tab.tableMeta?.schema?.trim());
+  if (schema && (tab.mode === "objects" || schema !== database)) {
+    lines.push({ label: t("tabs.tooltipSchema"), value: schema });
+  }
   if (tab.mode === "query" && queryTitle(tab)) {
     lines.unshift({ label: t("tabs.tooltipTitle"), value: tab.title });
   }
+  // The suffix can be ellipsized in a narrow tab, so the tooltip is where its full text lives.
+  const customSuffix = customTitleSuffix(tab);
+  if (customSuffix) lines.unshift({ label: t("tabs.tooltipSuffix"), value: customSuffix });
   if (tab.mode === "query" && tab.externalSqlPath) {
     lines.push({ label: t("tabs.tooltipFilePath"), value: tab.externalSqlPath });
     if (tab.externalSqlFileMissing) lines.push({ label: t("tabs.tooltipFileStatus"), value: t("tabs.externalFileMissing") });
@@ -330,14 +505,26 @@ export function tabTooltipLines(tab: QueryTab, t: Translate): { label: string; v
   if (tab.mode === "hbase" && tab.sql) {
     lines.push({ label: t("tabs.tooltipTable"), value: tab.sql });
   }
-  if (tab.mode === "objects" && tab.objectBrowser?.schema) {
-    lines.push({ label: t("tabs.tooltipSchema"), value: tab.objectBrowser.schema });
-  }
   return lines;
 }
 
-export function queryResultStatementLabel(result: Pick<QueryResult, "sourceLabel">): string | undefined {
-  return result.sourceLabel;
+type ResultSourceFields = Pick<QueryResult, "sourceLabel" | "sourceLabelKind" | "sourceQualifier" | "sourceName">;
+type ResultNamingOptions = { includeSourceDatabase?: boolean; namingMode?: ResultTabNamingMode; preferComments?: boolean };
+
+function resultSourceLabel(result: ResultSourceFields, includeSourceDatabase: boolean): string | undefined {
+  if (result.sourceName) {
+    if (!includeSourceDatabase) return result.sourceName;
+    return result.sourceQualifier ? `${result.sourceQualifier}.${result.sourceName}` : result.sourceName;
+  }
+  return result.sourceLabelKind === "comment" ? undefined : result.sourceLabel;
+}
+
+function resultNamingLabel(result: ResultSourceFields, options: ResultNamingOptions): string | undefined {
+  if (options.namingMode === "ordinal") return undefined;
+  const commentLabel = result.sourceLabelKind === "comment" ? result.sourceLabel : undefined;
+  if (options.namingMode === "comment") return commentLabel;
+  if (options.preferComments !== false && commentLabel) return commentLabel;
+  return resultSourceLabel(result, options.includeSourceDatabase !== false);
 }
 
 export function middleEllipsis(value: string, maxLength = 24): string {
@@ -348,6 +535,14 @@ export function middleEllipsis(value: string, maxLength = 24): string {
   const endLength = Math.floor(visibleLength / 2);
   const end = endLength > 0 ? value.slice(-endLength) : "";
   return `${value.slice(0, startLength)}...${end}`;
+}
+
+// 无来源对象的结果（如外层 SELECT * FROM (...) 包装查询）页签 tooltip 会回退到 SQL 文本；
+// 整条语句会把浮层撑成遮挡工作区的巨块并拦截点击，这里折叠空白并限制长度 (#13266)
+export function sourceStatementTooltip(statement: string | undefined, maxLength = 160): string | undefined {
+  const singleLine = statement?.replace(/\s+/g, " ").trim();
+  if (!singleLine) return undefined;
+  return singleLine.length > maxLength ? `${singleLine.slice(0, maxLength)}…` : singleLine;
 }
 
 export function resultSqlForGrid(tab: Pick<QueryTab, "result" | "resultBaseSql" | "lastExecutedSql" | "sql">): string {
@@ -386,6 +581,14 @@ export interface StatementExecutionMarker {
   successCount: number;
   errorCount: number;
   runningCount?: number;
+}
+
+export function sameStatementExecutionMarkers(a: readonly StatementExecutionMarker[], b: readonly StatementExecutionMarker[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((marker, index) => {
+    const other = b[index];
+    return marker.from === other.from && marker.status === other.status && marker.successCount === other.successCount && marker.errorCount === other.errorCount && (marker.runningCount ?? 0) === (other.runningCount ?? 0);
+  });
 }
 
 function lineStartOffset(sql: string, from: number): number {
@@ -433,20 +636,24 @@ export function statementExecutionMarkers(
   if (!results?.length || sqlTextFingerprint(editorSql) !== executionEditorFingerprint) return [];
   const submittedStatements = statementRanges(submittedSql, databaseType, parameterOptions);
   if (submittedStatements.length <= 1) return [];
-  const editorStatements = submittedSql === editorSql ? submittedStatements : statementRanges(editorSql, databaseType, parameterOptions);
+  const submittedStatementTexts = new Set(submittedStatements.map((statement) => statement.sql));
 
   const byLine = new Map<number, { success: number; error: number }>();
   for (const result of results) {
-    if (!Number.isInteger(result.statement_index) || result.statement_index! < 0) continue;
-    const statementIndex = result.statement_index!;
-    const submittedStatement = submittedStatements[statementIndex];
-    if (!submittedStatement || submittedStatement.sql !== result.sourceStatement) continue;
-    const range =
-      typeof result.sourceFrom === "number" && typeof result.sourceTo === "number" && editorSql.slice(result.sourceFrom, result.sourceTo) === result.sourceStatement
-        ? { from: result.sourceFrom, to: result.sourceTo, sql: result.sourceStatement }
-        : editorStatements[statementIndex]?.sql === result.sourceStatement
-          ? editorStatements[statementIndex]
-          : undefined;
+    if (result.server_message === true || !result.sourceStatement) continue;
+    const statementIndex = result.statement_index;
+    if (statementIndex !== undefined && (!Number.isInteger(statementIndex) || statementIndex < 0)) continue;
+    const absoluteRange =
+      Number.isInteger(result.sourceFrom) && Number.isInteger(result.sourceTo) && result.sourceFrom! >= 0 && result.sourceTo! > result.sourceFrom! && result.sourceTo! <= editorSql.length && editorSql.slice(result.sourceFrom, result.sourceTo) === result.sourceStatement
+        ? { from: result.sourceFrom!, to: result.sourceTo!, sql: result.sourceStatement }
+        : undefined;
+    // Manual transactions and non-streaming drivers can omit statement indexes.
+    // Their preserved editor ranges still identify the executed selection; never
+    // infer an unindexed result's position from its order in the result array.
+    if (statementIndex === undefined) {
+      if (!absoluteRange || !submittedStatementTexts.has(result.sourceStatement)) continue;
+    } else if (submittedStatements[statementIndex]?.sql !== result.sourceStatement) continue;
+    const range = absoluteRange ?? (submittedSql === editorSql && statementIndex !== undefined ? submittedStatements[statementIndex] : undefined);
     if (!range) continue;
     const from = lineStartOffset(editorSql, range.from);
     const current = byLine.get(from) ?? { success: 0, error: 0 };
@@ -475,19 +682,13 @@ export function queryResultExecutionSql(tab: Pick<QueryTab, "result" | "resultBa
   return tab.resultSortedSql || resultSqlForGrid(tab);
 }
 
-export function tabularResultItems(results: QueryResult[] | undefined, options: { includeSourceDatabase?: boolean } = {}): { result: QueryResult; index: number; n: number; label?: string; displayLabel?: string; labelTruncated: boolean; title?: string }[] {
+export function tabularResultItems(results: QueryResult[] | undefined, options: ResultNamingOptions = {}): { result: QueryResult; index: number; n: number; label?: string; displayLabel?: string; labelTruncated: boolean; title?: string }[] {
   if (!results) return [];
   return results
     .map((result, index) => ({ result, index }))
     .filter((item) => item.result.columns.length > 0 && item.result.server_message !== true)
     .map((item, ordinal) => {
-      const label = queryResultStatementLabel(item.result);
-      const { sourceName, sourceQualifier } = item.result;
-      // 只有在标签确实由“库名.对象名”拼成时才启用短名称，避免覆盖 `-- name: xxx` 之类的自定义名称
-      const qualifiedLabel = sourceName ? (sourceQualifier ? `${sourceQualifier}.${sourceName}` : sourceName) : undefined;
-      // 关闭“结果集名称包含数据库名”时，页签与结果列表只展示对象名；
-      // 完整名称（含库名）仍保留在 title，供悬浮提示与搜索使用。
-      const displaySource = options.includeSourceDatabase === false && sourceName && qualifiedLabel === label ? sourceName : label;
+      const displaySource = resultNamingLabel(item.result, options);
       const displayLabel = displaySource ? middleEllipsis(displaySource) : undefined;
       return {
         ...item,
@@ -495,7 +696,7 @@ export function tabularResultItems(results: QueryResult[] | undefined, options: 
         label: displaySource,
         displayLabel,
         labelTruncated: !!displaySource && displayLabel !== displaySource,
-        title: item.result.sourceLabel || item.result.sourceStatement,
+        title: item.result.sourceLabel || sourceStatementTooltip(item.result.sourceStatement),
       };
     });
 }
@@ -508,31 +709,33 @@ export function activeResultRun(tab: Pick<QueryTab, "resultRuns" | "activeResult
  * 执行批次默认显示名：取该批次主结果的来源（库名.表名 / 表名）。
  * 连表查询同样取 FROM 之后的第一个物理表，与结果集页签的来源解析保持一致。
  */
-function resultRunSourceLabel(run: QueryResultRun, includeSourceDatabase: boolean, fallback: { database?: string; databaseType?: DatabaseType }): string | undefined {
+function resultRunSourceLabel(run: QueryResultRun, options: ResultNamingOptions, fallback: { database?: string; databaseType?: DatabaseType }): string | undefined {
+  const includeSourceDatabase = options.includeSourceDatabase !== false;
+  const namingMode = options.namingMode ?? "source";
+  if (namingMode === "ordinal") return undefined;
   // 优先用批次自带的来源：非活动批次的结果 payload 会被回收，payload 里的来源会丢失
-  const own = includeSourceDatabase ? run.sourceLabel || run.sourceName : run.sourceName || run.sourceLabel;
+  const own = run.sourceLabelKind === "comment" ? (namingMode === "comment" || options.preferComments !== false ? run.sourceLabel : undefined) : namingMode === "comment" ? undefined : includeSourceDatabase ? run.sourceLabel || run.sourceName : run.sourceName || run.sourceLabel;
   if (own) return own;
   const candidates = run.result ? [run.result, ...(run.results ?? [])] : (run.results ?? []);
   for (const result of candidates) {
     if (!result) continue;
     // 批次级来源缺失时回退到结果本身；关闭“结果集名称包含数据库名”时优先用对象名
-    const label = includeSourceDatabase ? result.sourceLabel || result.sourceName : result.sourceName || result.sourceLabel;
+    const label = resultNamingLabel(result, options);
     if (label) return label;
   }
   // 历史批次（功能上线前创建的）没有来源信息：用批次 SQL 重新解析，连表查询同样取第一个物理表
-  if (run.sql && fallback.databaseType) {
+  if (namingMode === "source" && run.sql && fallback.databaseType) {
     const parts = queryResultSourceNameParts(run.sql, { database: fallback.database, databaseType: fallback.databaseType });
     if (parts) return includeSourceDatabase ? (parts.qualifier ? `${parts.qualifier}.${parts.name}` : parts.name) : parts.name;
   }
   return undefined;
 }
 
-export function resultRunItems(tab: Pick<QueryTab, "resultRuns" | "activeResultRunId">, options: { includeSourceDatabase?: boolean; database?: string; databaseType?: DatabaseType } = {}): { id: string; title: string; sequence: number; active: boolean; pinned: boolean; sourceLabel?: string }[] {
-  const includeSourceDatabase = options.includeSourceDatabase !== false;
+export function resultRunItems(tab: Pick<QueryTab, "resultRuns" | "activeResultRunId">, options: ResultNamingOptions & { database?: string; databaseType?: DatabaseType } = {}): { id: string; title: string; sequence: number; active: boolean; pinned: boolean; sourceLabel?: string }[] {
   const fallback = { database: options.database, databaseType: options.databaseType };
   const seenBySource = new Map<string, number>();
   return (tab.resultRuns ?? []).map((run) => {
-    const source = resultRunSourceLabel(run, includeSourceDatabase, fallback);
+    const source = resultRunSourceLabel(run, options, fallback);
     let sourceLabel = source;
     if (source) {
       // 同一张表被查询多次时用序号后缀区分页签（users、users (2)…）
@@ -556,17 +759,53 @@ export function resultGridCacheKey(tab: Pick<QueryTab, "id" | "activeResultRunId
   return `${tab.id}-${tab.activeResultRunId ?? "current"}-${tab.activeResultIndex ?? 0}`;
 }
 
-export function resultGridColumnWidthCacheKey(tab: Pick<QueryTab, "id"> & Partial<Pick<QueryTab, "activeResultIndex">>): string {
-  return `result-column-width-${tab.id}-${tab.activeResultIndex ?? 0}`;
+export function resultGridColumnWidthCacheKey(tab: Pick<QueryTab, "id"> & Partial<Pick<QueryTab, "activeResultIndex" | "externalSqlPath" | "savedSqlId">>): string {
+  const resultIndex = tab.activeResultIndex ?? 0;
+  if (tab.externalSqlPath) {
+    return `result-column-width-file-${normalizeExternalSqlPath(tab.externalSqlPath)}-${resultIndex}`;
+  }
+  if (tab.savedSqlId) {
+    return `result-column-width-saved-${tab.savedSqlId}-${resultIndex}`;
+  }
+  return `result-column-width-${tab.id}-${resultIndex}`;
 }
 
 export function resultGridInstanceKey(tab: Pick<QueryTab, "id" | "activeResultRunId" | "activeResultIndex" | "resultGridRevision">): string {
   return `${resultGridCacheKey(tab)}-${tab.resultGridRevision ?? "initial"}`;
 }
 
+export function resultGroupGridInstanceKeys(tab: Pick<QueryTab, "id" | "activeResultRunId" | "activeResultIndex" | "resultGridRevision" | "results">): string[] {
+  if (!tab.results?.length) return [resultGridInstanceKey(tab)];
+  return Array.from({ length: tab.results.length }, (_, activeResultIndex) => resultGridInstanceKey({ ...tab, activeResultIndex }));
+}
+
 export function nextExecutionSummaryView(currentView: OutputView, canShowResult: boolean): OutputView {
   if (currentView === "summary" && canShowResult) return "result";
   return "summary";
+}
+
+export type ExecutionSummaryStatus = "pending" | "running" | "success" | "error" | "skipped" | "cancelled";
+
+/** A statement whose duration is final: only these may report a backend time. */
+export function isSettledBatchStatement(status: ExecutionSummaryStatus): boolean {
+  return status === "success" || status === "error" || status === "cancelled";
+}
+
+/**
+ * Live elapsed time for the statement currently running inside a batch.
+ * It counts from the moment the statement itself started (`startedAt`, stamped
+ * when it switches to running). An item without one falls back to the batch
+ * start minus the durations of the settled statements before it.
+ */
+export function runningStatementElapsedMs(batch: Pick<BatchSqlExecution, "startedAt" | "items">, statementIndex: number, now: number): number {
+  const startedAt = batch.items[statementIndex]?.startedAt;
+  if (startedAt !== undefined) return Math.max(0, now - startedAt);
+  let settledMs = 0;
+  for (const item of batch.items) {
+    if (item.statementIndex >= statementIndex) break;
+    if (isSettledBatchStatement(item.status)) settledMs += item.executionTimeMs ?? 0;
+  }
+  return Math.max(0, now - batch.startedAt - settledMs);
 }
 
 export interface ExecutionSummaryItem {
@@ -576,7 +815,7 @@ export interface ExecutionSummaryItem {
   sql?: string;
   sourceFrom?: number;
   sourceTo?: number;
-  status: "pending" | "running" | "success" | "error" | "skipped" | "cancelled";
+  status: ExecutionSummaryStatus;
   error?: string;
   /** Backend-reported error row/column, when the driver provides one. */
   errorPosition?: SqlErrorPosition;
@@ -615,7 +854,10 @@ export function executionSummaryItems(tab: Pick<QueryTab, "result" | "results" |
         returnedRows,
         affectedRows,
         rowCount: hasTabularResult ? returnedRows : affectedRows,
-        executionTimeMs: item.executionTimeMs ?? result?.execution_time_ms ?? 0,
+        // Only a settled statement may inherit the backend time: the previous run's
+        // result stays mounted while the new one executes (#10008), so a running
+        // item would otherwise report the last run's duration (issue #16762).
+        executionTimeMs: item.executionTimeMs ?? (isSettledBatchStatement(item.status) ? (result?.execution_time_ms ?? 0) : 0),
         hasTabularResult,
         isError: item.status === "error",
       };
@@ -665,13 +907,14 @@ export function tabModeLabel(tab: QueryTab, t: Translate): string {
   if (tab.mode === "objects") return t("tabs.objects");
   if (tab.mode === "users") return t("tabs.users");
   if (tab.mode === "dolt-version-control") return t("doltVersionControl.title");
+  if (tab.mode === "database-search") return t("databaseSearch.title");
   return tab.mode;
 }
 
 export function tabDatabaseIconType(tab: QueryTab): string {
   const connectionStore = useConnectionStore();
   const connection = connectionStore.getConfig(tab.connectionId);
-  if (!connection) return "mq";
+  if (!connection) return tab.mode === "mq" ? "mq" : "unknown";
   if (connection.db_type === "mq") {
     const externalConfig = connection.external_config as { systemKind?: unknown } | undefined;
     const systemKind = typeof externalConfig?.systemKind === "string" ? externalConfig.systemKind : "";
@@ -710,9 +953,8 @@ export function tabIconClass(tab: QueryTab): string {
   if (tab.mode === "mongo") return "text-green-400";
   if (tab.mode === "vector") return "text-cyan-400";
   if (tab.mode === "structure") return "text-blue-500";
-  // query 的图标是数据库品牌 logo（TabModeIcon），不吃文字颜色；回退的
-  // Database 图标自带 text-blue-400，与 mq 模式同样返回空串。
-  if (tab.mode === "query") return "";
+  // Match the saved query file icon in the connection sidebar.
+  if (tab.mode === "query") return "text-blue-400";
   return "text-blue-600 dark:text-blue-400";
 }
 
@@ -740,7 +982,8 @@ export function appTabActiveIndicator(): string {
 }
 
 export function tabColorStyle(tab: QueryTab, active: boolean, isClassic: boolean): CSSProperties | undefined {
-  if (!useSettingsStore().editorSettings.colorizeConnectionTabs) {
+  const settings = useSettingsStore().editorSettings;
+  if (!settings.colorizeConnectionTabs || (settings.colorizeConnectionTabsScope === "active" && !active)) {
     const activeIndicator = appTabActiveIndicator();
     const background = appTabActiveBackground();
     if (isClassic) return active ? { "--app-tab-background": background, boxShadow: activeIndicator } : undefined;

@@ -57,6 +57,7 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
   interface BatchColumnSelectionCandidate {
     key: string;
     apply: string;
+    comment?: string;
   }
 
   interface BatchColumnSelectionSession {
@@ -70,6 +71,7 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
     replaceSelectWildcard?: true;
     candidates: BatchColumnSelectionCandidate[];
     selectedKeys: Set<string>;
+    lastPressedCandidateKey?: string;
     completionOptions: Map<string, QueryCompletionOption>;
   }
 
@@ -252,6 +254,10 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
   }
 
   function prepareBatchColumnSelectionSession(items: SqlCompletionItem[], document: string, from: number, to: number): BatchColumnSelectionSession | null {
+    if (settingsStore.editorSettings.batchColumnSelectionEnabled === false) {
+      clearBatchColumnSelectionSession();
+      return null;
+    }
     const selectableItems = items.filter((item) => item.type === "column" && item.batchSelectionMode && item.apply);
     if (selectableItems.length === 0) {
       // One completion request builds several result sets (the local pass plus
@@ -269,7 +275,7 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
     }
 
     const mode = selectableItems[0]!.batchSelectionMode!;
-    const candidates = selectableItems.filter((item) => item.batchSelectionMode === mode).map((item) => ({ key: batchColumnSelectionCandidateKey(item), apply: item.apply! }));
+    const candidates = selectableItems.filter((item) => item.batchSelectionMode === mode).map((item) => ({ key: batchColumnSelectionCandidateKey(item), apply: item.batchSelectionApply ?? item.apply!, comment: item.comment }));
     const key = `${mode}\u0000${from}\u0000${to}\u0000${document}`;
     if (!batchColumnSelectionSession || batchColumnSelectionSession.key !== key) {
       batchColumnSelectionSession = {
@@ -315,12 +321,20 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
     return option;
   }
 
-  function toggleBatchColumnSelection(view: EditorViewType, sessionKey: string, candidateKey: string) {
+  function toggleBatchColumnSelection(view: EditorViewType, sessionKey: string, candidateKey: string, options?: { refresh?: boolean; checkbox?: HTMLInputElement }) {
     const session = batchColumnSelectionSession;
     if (!session || session.key !== sessionKey || !session.candidates.some((candidate) => candidate.key === candidateKey)) return;
-    setBatchColumnSelectionValue(sessionKey, candidateKey, !session.selectedKeys.has(candidateKey));
+    setBatchColumnSelectionValue(sessionKey, candidateKey, !session.selectedKeys.has(candidateKey), options?.checkbox);
     updateBatchColumnSelectionActionLabel(view, sessionKey);
     // Reopen the list so the action row and all virtualized checkboxes reflect the new state.
+    //
+    // A row press is the exception (#15929): reopening the list starts the
+    // completion source again, and while that source is pending CodeMirror has
+    // no active completion, so the second press of a double-click could not be
+    // applied — "double-click a field to insert it" silently did nothing. The
+    // pressed row's checkbox is updated in place instead, and the action row
+    // label is rewritten above, so the list does not have to be rebuilt.
+    if (options?.refresh === false) return;
     scheduleBatchColumnSelectionRefresh(view, sessionKey, candidateKey);
   }
 
@@ -499,23 +513,39 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
     return checkbox;
   }
 
-  // The checkbox above only guards its own hitbox. A mousedown/click anywhere
-  // else in the row (the label, detail text, icon — most of the row's area)
-  // falls through to CodeMirror's own list-item handler, which accepts that
-  // row as a single completion and discards every other checked field. Guard
-  // the whole row the same way, at the document level, since the completion
-  // tooltip renders outside the editor's own DOM (see tooltipParent above).
+  // Capture row presses because the completion tooltip renders outside the editor.
+  // Single presses toggle the checkbox. A second press on the same row in a
+  // double-click reaches CodeMirror's own single-completion handler.
   function onBatchColumnSelectionRowGuard(event: MouseEvent) {
-    if (event.button !== 0 || !batchColumnSelectionSession) return;
+    const session = batchColumnSelectionSession;
+    if (event.button !== 0 || !session) return;
+    const previousCandidateKey = session.lastPressedCandidateKey;
+    const pressed = event.type === "mousedown";
+    if (pressed) session.lastPressedCandidateKey = undefined;
     const target = event.target;
     if (!(target instanceof Element) || target.closest("input.cm-batch-column-selection-checkbox")) return;
     const hit = batchColumnSelectionMarkerAtPoint(event.clientX, event.clientY);
-    if (!hit || hit.marker.sessionKey !== batchColumnSelectionSession.key) return;
+    if (!hit || hit.marker.sessionKey !== session.key || target.closest("[role='option']") !== hit.checkbox.closest("[role='option']")) return;
+    const currentView = view.value;
+    const isSecondPressOfDoubleClick = event.detail === 2 && previousCandidateKey === hit.marker.candidateKey;
+    // The double-click's second press is deliberately let through so CodeMirror's
+    // own list handler can run: @codemirror/autocomplete accepts a completion
+    // from the row's *mousedown* (CompletionTooltip's own listener calls
+    // applyCompletion), so the mousedown is the event that has to get through.
+    if (pressed && isSecondPressOfDoubleClick) {
+      if (currentView && !currentView.state.readOnly && currentView.state.doc.toString() === session.document) {
+        return;
+      }
+    }
+
     event.preventDefault();
     event.stopPropagation();
-    if (event.type !== "mousedown") return;
-    const currentView = view.value;
-    if (currentView) toggleBatchColumnSelection(currentView, hit.marker.sessionKey, hit.marker.candidateKey);
+    if (pressed && currentView) {
+      session.lastPressedCandidateKey = hit.marker.candidateKey;
+      // Keep the list open (and its completion active) so the second press of a
+      // double-click can still be applied by CodeMirror (#15929).
+      toggleBatchColumnSelection(currentView, hit.marker.sessionKey, hit.marker.candidateKey, { refresh: false, checkbox: hit.checkbox });
+    }
   }
 
   function renderBatchColumnSelectionActionMarker(completion: Completion): Node | null {
@@ -532,17 +562,17 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
     const session = batchColumnSelectionSession;
     if (!session || session.key !== item.sessionKey || session.document !== view.state.doc.toString()) return;
 
-    const selected = session.candidates.filter((candidate) => session.selectedKeys.has(candidate.key));
+    const includeComments = settingsStore.editorSettings.batchColumnSelectionIncludeComments;
+    const selected = session.candidates.filter((candidate) => session.selectedKeys.has(candidate.key)).map((candidate) => (includeComments ? candidate : { ...candidate, comment: undefined }));
     if (selected.length === 0) {
       toast(t("editor.completion.selectColumnsBeforeInsert"), 3000);
       return;
     }
 
-    const columns = batchColumnSelectionColumnList(
-      selected.map((candidate) => candidate.apply),
-      session.mode,
-      session.qualifier,
-    );
+    const line = view.state.doc.lineAt(from);
+    const lineIndent = line.text.match(/^\s*/)?.[0] ?? "";
+    const indent = lineIndent || "  ";
+
     let replaceTo = batchColumnSelectionReplaceTo({
       from,
       to,
@@ -551,7 +581,34 @@ export function useQueryEditorBatchSelection(options: QueryEditorBatchSelectionO
       replaceClosingQuote: session.replaceClosingQuote,
       replaceSelectWildcard: session.replaceSelectWildcard,
     });
+
+    const hasComments = session.mode === "select" && selected.some((candidate) => !!candidate.comment?.trim());
+    let trailingComma = false;
+    let pushRestToNewLine = false;
+
+    if (hasComments) {
+      const lineAfterTo = view.state.doc.lineAt(replaceTo);
+      const restOfLine = lineAfterTo.text.slice(replaceTo - lineAfterTo.from);
+      const commaMatch = restOfLine.match(/^\s*,/);
+      if (commaMatch) {
+        trailingComma = true;
+        replaceTo += commaMatch[0].length;
+      }
+      const remainingAfterComma = commaMatch ? restOfLine.slice(commaMatch[0].length) : restOfLine;
+      if (remainingAfterComma.trim().length > 0) {
+        pushRestToNewLine = true;
+        const leadingSpaceMatch = remainingAfterComma.match(/^\s+/);
+        if (leadingSpaceMatch) {
+          replaceTo += leadingSpaceMatch[0].length;
+        }
+      }
+    }
+
+    const columns = batchColumnSelectionColumnList(selected, session.mode, session.qualifier, indent, { trailingComma });
     let insert = columns;
+    if (pushRestToNewLine) {
+      insert = `${insert}\n${lineIndent}`;
+    }
     if (session.mode === "insert") {
       const replacement = batchColumnSelectionInsertReplacement({
         document: view.state.doc.toString(),
