@@ -63,7 +63,7 @@
 
 上游镜像推送需要工作流权限或仓库部署密钥。使用部署密钥前，必须验证旧 SHA、目标 SHA、仓库和开放 PR 状态，并运行 `.github/scripts/dbx-next-check-mirror.py`。镜像只推送官方提交，不执行官方工作流。
 
-`main` 推进后由 `release-next.yml` 负责构建 CLI、桌面包、便携包、更新清单和签名。发布前后都要核对源码 SHA、Release 目标 SHA、`latest.json`、签名文件和 `SHA256SUMS`。发布检查失败时保留失败记录，不跳过验证直接发包。
+`release-next.yml` 监听 `main` 推送、版本标签和手动 dispatch。`main` 推送会读取 `package.json` 版本，在对应 `v<version>` 尚未发布时自动构建 CLI、桌面包、便携包、更新清单和签名并创建 Release。相同版本已经发布时安全跳过，发布新代码前先同步提升 `package.json` 与 Tauri 版本。标签和手动 dispatch 继续支持显式发布。发布前后都要核对源码 SHA、Release 目标 SHA、`latest.json`、签名文件和 `SHA256SUMS`。发布检查失败时保留失败记录，不跳过验证直接发包。
 
 ## 向官方提交 PR
 
