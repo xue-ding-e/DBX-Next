@@ -842,7 +842,14 @@ impl WebBackend {
                         dbx_core::ai::plugin_tools::MAX_TOOLS_PER_PLUGIN
                     },
                 );
-                Ok(crate::plugin_tools::PluginToolProvider { plugin_id, plugin_name, tools })
+                Ok(crate::plugin_tools::PluginToolProvider {
+                    plugin_id,
+                    plugin_name,
+                    tools,
+                    scope: None,
+                    scope_list_method: None,
+                    toolsets: std::collections::BTreeMap::new(),
+                })
             })
             .collect()
     }
@@ -1275,7 +1282,14 @@ impl LocalBackend {
                     if tools.is_empty() {
                         log::debug!("[mcp] plugin {plugin_id} exposes no MCP tools");
                     } else {
-                        providers.push(crate::plugin_tools::PluginToolProvider { plugin_id, plugin_name, tools });
+                        providers.push(crate::plugin_tools::PluginToolProvider {
+                            plugin_id,
+                            plugin_name,
+                            tools,
+                            scope: None,
+                            scope_list_method: None,
+                            toolsets: std::collections::BTreeMap::new(),
+                        });
                     }
                 }
                 Err(err) if plugin_lacks_mcp_surface(&err) => {
@@ -1596,6 +1610,7 @@ impl DbxBackend for LocalBackend {
                 connection.id.clone(),
                 database.to_string(),
                 client_session_id.to_string(),
+                None,
             ),
             owner_config,
             resource_permit,
@@ -3167,6 +3182,8 @@ fn query_result(columns: Vec<String>, rows: Vec<Vec<Value>>, affected_rows: u64)
         has_more: false,
         elasticsearch_raw_body: None,
         messages: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
+        raw_key_cells: Vec::new(),
     }
 }
 
@@ -3278,6 +3295,8 @@ fn infer_document_columns(documents: &[Value]) -> Vec<ColumnInfo> {
             name,
             data_type,
             resolved_schema: None,
+            resolved_table: None,
+            resolved_object_type: None,
             is_nullable: true,
             column_default: None,
             is_primary_key: false,

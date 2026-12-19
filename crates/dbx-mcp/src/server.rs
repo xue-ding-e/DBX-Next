@@ -2352,13 +2352,14 @@ impl DbxMcpServer {
             Ok(argv) => argv,
             Err(error) => return tool_error("REDIS_COMMAND_BLOCKED", error),
         };
-        if argv[0].eq_ignore_ascii_case("SELECT") {
+        if argv[0].eq_ignore_ascii_case(b"SELECT") {
             return tool_error(
                 "REDIS_DATABASE_SELECTION_REQUIRED",
                 "Redis SELECT is not available through MCP. Set the db argument to the logical database number instead; when db is omitted, DBX uses the current scoped database.",
             );
         }
-        let safety = classify_command(&argv[0]);
+        let command_name = String::from_utf8_lossy(&argv[0]);
+        let safety = classify_command(&command_name);
         let policy = effective_policy_for_database_with_groups(
             &resolved.policy,
             &resolved.group_ids,
@@ -2383,7 +2384,7 @@ impl DbxMcpServer {
                 "REDIS_COMMAND_BLOCKED",
                 format!(
                     "Dangerous Redis command \"{}\" is disabled in DBX MCP settings.",
-                    argv[0].to_ascii_uppercase()
+                    command_name.to_ascii_uppercase()
                 ),
             );
         }
@@ -4406,6 +4407,8 @@ fn empty_query_result() -> dbx_core::db::QueryResult {
         has_more: false,
         elasticsearch_raw_body: None,
         messages: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
+        raw_key_cells: Vec::new(),
     }
 }
 
@@ -5474,6 +5477,8 @@ mod tests {
                     has_more: false,
                     elasticsearch_raw_body: None,
                     messages: Vec::new(),
+                    deferred_large_value_cells: Vec::new(),
+                    raw_key_cells: Vec::new(),
                 },
                 in_transaction: self.in_transaction,
             })
@@ -5830,6 +5835,8 @@ mod tests {
                     has_more: false,
                     elasticsearch_raw_body: None,
                     messages: vec![],
+                    deferred_large_value_cells: Vec::new(),
+                    raw_key_cells: Vec::new(),
                 },
                 execution_error,
                 statement_index: Some(0),
@@ -8869,6 +8876,8 @@ mod tests {
                 has_more: false,
                 elasticsearch_raw_body: None,
                 messages: vec![],
+                deferred_large_value_cells: Vec::new(),
+                raw_key_cells: Vec::new(),
             },
             execution_error: true,
             statement_index: Some(2),
@@ -8902,6 +8911,8 @@ mod tests {
                 has_more: false,
                 elasticsearch_raw_body: None,
                 messages: vec![],
+                deferred_large_value_cells: Vec::new(),
+                raw_key_cells: Vec::new(),
             },
             execution_error: false,
             statement_index: None,
@@ -8936,6 +8947,8 @@ mod tests {
                 has_more: false,
                 elasticsearch_raw_body: None,
                 messages: vec![],
+                deferred_large_value_cells: Vec::new(),
+                raw_key_cells: Vec::new(),
             },
             execution_error: false,
             statement_index: Some(0),
