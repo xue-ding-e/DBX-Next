@@ -25,8 +25,65 @@ env:
   OFFICIAL_REF: refs/remotes/upstream/main
 
 jobs:
-  mirror:
+  guard:
+    name: Gate the previous scheduled sync
     if: github.repository == 'xue-ding-e/DBX-Next' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Stop after a failed automatic sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != schedule ]]; then
+            echo 'Manual dispatch bypasses the scheduled-sync failure gate.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          previous=$(gh api --paginate \
+            "repos/$REPOSITORY/actions/workflows/sync-upstream-next.yml/runs?per_page=100" \
+            | jq -s --arg current "$CURRENT_RUN_ID" '
+                [.[].workflow_runs[]?
+                  | select((.id | tostring) != $current)
+                  | select(.status == "completed")]
+                | sort_by(.run_number)
+                | last // empty
+              ')
+
+          if [[ -z "$previous" ]]; then
+            echo 'No previous completed upstream-sync run was found. Continuing.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          previous_id=$(jq -r '.id' <<< "$previous")
+          previous_conclusion=$(jq -r '.conclusion // empty' <<< "$previous")
+          if [[ "$previous_conclusion" != success ]]; then
+            echo "::error::Scheduled upstream sync is blocked because run $previous_id ended with '$previous_conclusion'. Use workflow_dispatch after reviewing the failure."
+            {
+              echo '### Scheduled upstream sync blocked'
+              echo "- Previous run: $previous_id"
+              echo "- Previous conclusion: $previous_conclusion"
+              echo '- Recovery: run this workflow manually after reviewing the failed run.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "Previous upstream-sync run $previous_id succeeded. Continuing." >> "$GITHUB_STEP_SUMMARY"
+
+  mirror:
+    if: >-
+      needs.guard.result == 'success' &&
+      github.repository == 'xue-ding-e/DBX-Next' &&
+      github.ref == 'refs/heads/main'
+    needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -66,7 +123,7 @@ jobs:
 
   mirror-ssh:
     if: needs.mirror.outputs.status == 'needs-ssh'
-    needs: mirror
+    needs: [guard, mirror]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -118,7 +175,11 @@ jobs:
           echo "Official mirror: $MIRROR_TARGET" >> "$GITHUB_STEP_SUMMARY"
 
   prepare:
-    if: github.repository == 'xue-ding-e/DBX-Next' && github.ref == 'refs/heads/main'
+    if: >-
+      needs.guard.result == 'success' &&
+      github.repository == 'xue-ding-e/DBX-Next' &&
+      github.ref == 'refs/heads/main'
+    needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -210,9 +271,10 @@ jobs:
 
   integrate:
     if: >-
+      needs.guard.result == 'success' &&
       needs.validate.result == 'success' &&
       (github.event_name == 'schedule' || inputs.apply)
-    needs: [prepare, validate]
+    needs: [guard, prepare, validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
