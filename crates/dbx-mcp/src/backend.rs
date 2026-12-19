@@ -4052,6 +4052,10 @@ mod tests {
                     start_position: Some(PeekStartPosition::Offset),
                     partition: Some(2),
                     offset: Some(17),
+                    timestamp: None,
+                    end_timestamp: None,
+                    sort_order: None,
+                    keyword: None,
                 },
             )
             .await

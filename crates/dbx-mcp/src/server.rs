@@ -2539,6 +2539,7 @@ impl DbxMcpServer {
                 payload_base64: request.payload_base64,
                 payload_text: request.payload_text,
                 headers: request.headers,
+                properties: None,
                 partition: request.partition,
                 exchange: request.exchange,
                 routing_key: request.routing_key,
@@ -5207,7 +5208,7 @@ fn format_send_message_result(
     result: &dbx_core::mq::SendMessageResponse,
 ) -> String {
     let mut output = format!(
-        "Message sent to {}.\ntopic: {}\npartition: {}\noffset: {}",
+        "Message sent to {}.\ntopic: {}\npartition: {:?}\noffset: {}",
         system_kind.as_str(),
         result.topic,
         result.partition,
