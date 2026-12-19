@@ -324,14 +324,8 @@ pub async fn call_cli_operation<B: crate::backend::DbxBackend + ?Sized>(
 /// into the rmcp wire type, degrading to a plain text payload for plugins
 /// that return something else.
 pub fn call_result_to_rmcp(value: Value) -> rmcp::model::CallToolResult {
-    use rmcp::model::{CallToolResult, ContentBlock, ResultType};
+    use rmcp::model::{CallToolResult, ContentBlock};
     if let Ok(mut result) = serde_json::from_value::<CallToolResult>(value.clone()) {
-        // Deserialization bypasses the constructors, so a plugin answer
-        // without `resultType` decodes to `None` and the field disappears on
-        // the wire — but 2026-07-28 peers require it. Fill in `complete`
-        // while keeping a discriminator the plugin set itself; the server
-        // handler strips the field for legacy peers.
-        result.result_type.get_or_insert(ResultType::COMPLETE);
         return result;
     }
     let text = if value.is_null() { "(the tool returned no output)".to_string() } else { value.to_string() };

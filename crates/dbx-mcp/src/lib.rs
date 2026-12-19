@@ -14,7 +14,6 @@ pub mod runtime;
 pub mod server;
 pub mod session;
 pub mod transaction;
-pub mod transport;
 
 pub use backend::{ConnectionSummary, DbxBackend, LocalBackend, UnavailableBackend, WebBackend};
 pub use dbx_core::mongo_shell as mongo;
@@ -23,4 +22,3 @@ pub use http_auth::HttpAuth;
 pub use runtime::{HttpRuntimeConfig, McpTransport, RuntimeConfig};
 pub use server::{DbxMcpServer, McpScope};
 pub use session::McpSessionStore;
-pub use transport::with_legacy_discovery_fallback;

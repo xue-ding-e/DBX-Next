@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use dbx_mcp::{
-    http::serve_streamable_http, with_legacy_discovery_fallback, DbxBackend, DbxMcpServer, LocalBackend, McpTransport,
+    http::serve_streamable_http, DbxBackend, DbxMcpServer, LocalBackend, McpTransport,
     RuntimeConfig, UnavailableBackend, WebBackend,
 };
 use rmcp::ServiceExt;
@@ -68,8 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     match runtime.transport {
         McpTransport::Stdio => {
-            let transport = with_legacy_discovery_fallback(rmcp::transport::stdio());
-            let service = DbxMcpServer::new(backend).serve(transport).await?;
+            let service = DbxMcpServer::new(backend).serve(rmcp::transport::stdio()).await?;
             service.waiting().await?;
             Ok(())
         }
