@@ -842,6 +842,13 @@ impl McpScope {
 }
 
 impl DbxMcpServer {
+    pub fn tool_catalog() -> dbx_core::mcp_catalog::McpToolCatalog {
+        let tools = Self::tool_router().list_all();
+        dbx_core::mcp_catalog::tool_catalog().with_router_details(tools.iter().map(|tool| {
+            (tool.name.as_ref(), tool.description.as_deref().unwrap_or_default(), tool.input_schema.as_ref())
+        }))
+    }
+
     pub fn new(backend: Arc<dyn DbxBackend>) -> Self {
         Self::with_runtime_options(backend, McpScope::from_env(), std::env::var_os("DBX_WEB_URL").is_some())
     }

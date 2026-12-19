@@ -517,6 +517,9 @@ pub async fn download_update(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_millis() as u64,
+            channel: dbx_core::update::UpdateChannel::Stable,
+            release_tag: Some(format!("v{version}")),
+            is_promoted: true,
         };
         let bytes = match &ready {
             ReadyUpdate::Installer { bytes, .. } => bytes,
@@ -953,6 +956,9 @@ mod tests {
                     release_url: String::new(),
                     release_notes: String::new(),
                     downloaded_at: 0,
+                    channel: dbx_core::update::UpdateChannel::Stable,
+                    release_tag: None,
+                    is_promoted: true,
                 },
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
