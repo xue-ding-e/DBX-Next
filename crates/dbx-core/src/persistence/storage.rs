@@ -6,6 +6,11 @@ pub use dbx_drivers::runtime_config::{
 mod type_execution_receipts;
 pub use type_execution_receipts::{TypeExecutionBinding, TypeRecoveryContext};
 
+#[path = "meatshell_storage.rs"]
+mod meatshell_storage;
+#[path = "route_storage.rs"]
+mod route_storage;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
