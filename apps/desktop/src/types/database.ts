@@ -781,14 +781,37 @@ export interface PluginMcpContribution {
   ai_tools?: boolean;
   external_tools?: boolean;
   rpc_tools?: Record<string, PluginRpcToolDeclaration>;
-}
-
   /** Optional grouping of the plugin's tools for the MCP settings UI. */
   toolsets?: Array<{ id: string; title: string; description?: string }>;
   /** Optional per-tool declarations keyed by tool name. */
   tools?: Record<string, { toolset?: string; access?: "read" | "write" | "full" }>;
   /** Optional sub-scope below a connection (e.g. a Kubernetes namespace). */
   scope?: { kind: string; title: string; argument: string; list_method?: string };
+}
+
+export interface PluginRpcToolDeclaration {
+  method: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  access: "read" | "write" | "full";
+  connection?: "none" | "id" | "lifecycle" | "both";
+  snapshot?: PluginRpcSnapshot;
+}
+
+export interface PluginRpcSnapshot {
+  event_method: string;
+  stop_method: string;
+  closed_event_method?: string | null;
+  event_connection_field?: string;
+  event_feed_field?: string;
+  feed_id_field?: string;
+  stop_feed_field?: string;
+  duration_param?: string;
+  max_messages_param?: string;
+  default_duration_ms?: number;
+  max_duration_ms?: number;
+  default_max_messages?: number;
+  max_messages?: number;
 }
 
 /**

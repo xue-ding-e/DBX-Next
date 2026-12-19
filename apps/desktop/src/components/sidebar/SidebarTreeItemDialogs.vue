@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import DdlStorageToggle from "@/components/objects/DdlStorageToggle.vue";
-import { connectionDeleteTargetSnapshot, structurePreviewDdlStorageType } from "./sidebarTreeDialogState";
-import { computed, ref, toRefs, watch } from "vue";
+import type { DdlTextPreferences } from "@/lib/sql/ddlTextPreferences";
+import OracleViewRenamePreview from "@/components/objects/OracleViewRenamePreview.vue";
+import OracleRoutineRenamePreview from "@/components/objects/OracleRoutineRenamePreview.vue";
+import OracleTableRenamePreview from "@/components/objects/OracleTableRenamePreview.vue";
+import OraclePackageSaveAsDialog from "@/components/objects/OraclePackageSaveAsDialog.vue";
+import { structurePreviewDdlPreferences, structurePreviewDdlStorageType } from "./sidebarTreeDialogState";
+import { computed, toRefs, watch } from "vue";
 import { AlertTriangle, Check, Loader2, Clipboard, Plus, Trash2, Upload } from "@lucide/vue";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -13,6 +18,14 @@ import { SidebarMongoIndexManagerDialog } from "./sidebarAsyncDialogs";
 
 const props = defineProps<{ controller: Record<string, any> }>();
 const emit = defineEmits<{ closed: [] }>();
+
+// #16698: the preview body and these switches now share one local source, so flipping
+// a switch re-renders this preview without rewriting the editor defaults every other
+// DDL surface reads.
+const previewDdlPreferences = structurePreviewDdlPreferences;
+function updatePreviewDdlPreferences(preferences: DdlTextPreferences) {
+  structurePreviewDdlPreferences.value = preferences;
+}
 const {
   node,
   t,
@@ -35,7 +48,40 @@ const {
   renameObjectDialogTitle,
   renameObjectPreviewSql,
   renameObjectError,
+  renameObjectWarning,
   confirmRenameObject,
+  viewRenamePlan,
+  viewRenameDrafts,
+  routineRenamePlan,
+  routineRenameDrafts,
+  tableRenamePlan,
+  tableRenameDrafts,
+  packageSaveAsOpen,
+  packageSaveAsTarget,
+  packageSaveAsName,
+  packageSaveAsPlan,
+  packageSaveAsDrafts,
+  packageSaveAsLoading,
+  packageSaveAsValidating,
+  packageSaveAsExecuting,
+  packageSaveAsError,
+  packageSaveAsDiagnostic,
+  confirmPackageSaveAs,
+  editPackageSaveAsDraft,
+  validatePackageSaveAsDrafts,
+  viewRenameLoading,
+  viewRenameValidating,
+  viewRenameExecuting,
+  isOracleViewRename,
+  isOracleRoutineRename,
+  isOracleTableRename,
+  editSidebarViewRenameDraft,
+  editSidebarRoutineRenameDraft,
+  editSidebarTableRenameDraft,
+  validateSidebarViewRenameDrafts,
+  validateSidebarRoutineRenameDrafts,
+  validateSidebarTableRenameDrafts,
+  refreshRenameObjectPreviewSql,
   showStructurePreviewDialog,
   structurePreviewTitle,
   isLoadingStructurePreview,
@@ -54,6 +100,7 @@ const {
   showPasteDialog,
   pasteTableEntries,
   pasteTableMode,
+  pasteTableFromClipboard,
   pasteTableDataCopySupported,
   confirmPasteTable,
   showCreateDatabaseDialog,
@@ -112,6 +159,11 @@ const {
   cloneMongoCollectionError,
   cloneMongoCollectionLoading,
   confirmCloneMongoCollection,
+  showCreateMongoCollectionDialog,
+  createMongoCollectionName,
+  createMongoCollectionError,
+  createMongoCollectionLoading,
+  confirmCreateMongoCollection,
   showCreateMongoIndexDialog,
   showCreateMeilisearchIndexDialog,
   meilisearchCreateIndexUid,
@@ -147,6 +199,7 @@ const {
   schemaCommentPreviewSql,
   confirmEditSchemaComment,
   canSetCreateDatabaseCharset,
+  canSetCreatePostgresEncoding,
   updateCreateDatabaseCharset,
   canEditDatabaseCharsetCollation,
   updateEditDatabaseCharset,
@@ -178,28 +231,6 @@ function closeCreateDatabaseResult() {
   showCreateDatabasePreviewDialog.value = false;
 }
 
-const connectionDeletePending = ref(false);
-
-async function confirmConnectionDelete() {
-  if (connectionDeletePending.value) return;
-  connectionDeletePending.value = true;
-  try {
-    await confirmDelete.value();
-  } finally {
-    connectionDeletePending.value = false;
-  }
-}
-
-function cancelConnectionDelete() {
-  showDeleteConfirm.value = false;
-  connectionDeleteTargetSnapshot.value = [];
-}
-
-function updateConnectionDeleteDialogOpen(open: boolean) {
-  showDeleteConfirm.value = open;
-  if (!open) connectionDeleteTargetSnapshot.value = [];
-}
-
 function updateDeleteGroupDialogOpen(open: boolean) {
   if (!open && deletingConnectionGroups.value) return;
   showDeleteGroupConfirm.value = open;
@@ -207,6 +238,10 @@ function updateDeleteGroupDialogOpen(open: boolean) {
 
 function preventDeleteGroupDialogDismiss(event: Event) {
   if (deletingConnectionGroups.value) event.preventDefault();
+}
+
+function preventCreateMongoCollectionDialogDismiss(event: Event) {
+  if (createMongoCollectionLoading.value) event.preventDefault();
 }
 
 const mongoIndexCollectionName = computed(() => node.value.tableName || node.value.label);
@@ -219,9 +254,6 @@ function mongoIndexTypeLabel(type: string): string {
 
 watch(
   [
-    // The modal closes immediately, but ConnectionTree must retain its controller
-    // until failure can reopen it or successful cleanup has finished.
-    connectionDeletePending,
     showDeleteConfirm,
     showMoveToNewGroupDialog,
     showDeleteGroupConfirm,
@@ -238,6 +270,7 @@ watch(
     showDeleteNacosNamespaceConfirm,
     showRenameMongoCollectionDialog,
     showCloneMongoCollectionDialog,
+    showCreateMongoCollectionDialog,
     showCreateMongoIndexDialog,
     showCreateMeilisearchIndexDialog,
     showMongoIndexManagerDialog,
@@ -253,7 +286,7 @@ watch(
 </script>
 
 <template>
-  <Dialog :open="showDeleteConfirm" @update:open="updateConnectionDeleteDialogOpen">
+  <Dialog v-model:open="showDeleteConfirm">
     <DialogContent class="sm:max-w-[400px]">
       <DialogHeader>
         <DialogTitle>{{ t("contextMenu.confirmDeleteTitle") }}</DialogTitle>
@@ -262,8 +295,15 @@ watch(
         {{ connectionDeleteConfirmMessage() }}
       </p>
       <DialogFooter>
-        <Button variant="outline" @click="cancelConnectionDelete">{{ t("dangerDialog.cancel") }}</Button>
-        <Button variant="destructive" @click="confirmConnectionDelete">{{ connectionDeleteMenuLabel() }}</Button>
+        <Button variant="outline" @click="showDeleteConfirm = false">{{ t("dangerDialog.cancel") }}</Button>
+        <Button
+          variant="destructive"
+          @click="
+            showDeleteConfirm = false;
+            confirmDelete();
+          "
+          >{{ connectionDeleteMenuLabel() }}</Button
+        >
       </DialogFooter>
     </DialogContent>
   </Dialog>
@@ -303,19 +343,74 @@ watch(
     </DialogContent>
   </Dialog>
 
+  <OraclePackageSaveAsDialog
+    :open="packageSaveAsOpen"
+    :old-name="packageSaveAsTarget?.objectName || packageSaveAsTarget?.label || ''"
+    :new-name="packageSaveAsName"
+    :plan="packageSaveAsPlan || null"
+    :drafts="packageSaveAsDrafts"
+    :error="packageSaveAsError"
+    :diagnostic="packageSaveAsDiagnostic"
+    :loading="packageSaveAsLoading"
+    :validating="packageSaveAsValidating"
+    :executing="packageSaveAsExecuting"
+    @update:open="packageSaveAsOpen = $event"
+    @update:new-name="packageSaveAsName = $event"
+    @edit="editPackageSaveAsDraft"
+    @validate="validatePackageSaveAsDrafts"
+    @reload="validatePackageSaveAsDrafts"
+    @confirm="confirmPackageSaveAs"
+  />
   <Dialog v-model:open="showRenameObjectDialog">
-    <DialogContent class="sm:max-w-[420px]">
+    <DialogContent :class="isOracleViewRename || isOracleRoutineRename || isOracleTableRename ? 'sm:max-w-[min(90vw,900px)]' : 'sm:max-w-[420px]'">
       <DialogHeader>
         <DialogTitle>{{ renameObjectDialogTitle }}</DialogTitle>
       </DialogHeader>
       <div class="grid gap-3">
         <Input v-model="renameObjectName" :placeholder="t('contextMenu.renameObjectNamePlaceholder')" @keydown.enter.prevent="confirmRenameObject" />
-        <pre v-if="renameObjectPreviewSql" class="max-h-32 min-w-0 max-w-full overflow-auto rounded bg-muted p-3 text-xs whitespace-pre-wrap" v-html="highlight(renameObjectPreviewSql)"></pre>
+        <OracleViewRenamePreview
+          v-if="isOracleViewRename"
+          :plan="viewRenamePlan || null"
+          :drafts="viewRenameDrafts"
+          :loading="viewRenameLoading"
+          :validating="viewRenameValidating"
+          :executing="viewRenameExecuting"
+          @edit="editSidebarViewRenameDraft"
+          @validate="validateSidebarViewRenameDrafts()"
+          @reload="validateSidebarViewRenameDrafts()"
+        />
+        <OracleRoutineRenamePreview
+          v-else-if="isOracleRoutineRename"
+          :plan="routineRenamePlan || null"
+          :drafts="routineRenameDrafts"
+          :loading="viewRenameLoading"
+          :validating="viewRenameValidating"
+          :executing="viewRenameExecuting"
+          @edit="editSidebarRoutineRenameDraft"
+          @validate="validateSidebarRoutineRenameDrafts"
+          @reload="refreshRenameObjectPreviewSql()"
+        />
+        <OracleTableRenamePreview
+          v-else-if="isOracleTableRename"
+          :plan="tableRenamePlan || null"
+          :drafts="tableRenameDrafts"
+          :loading="viewRenameLoading"
+          :validating="viewRenameValidating"
+          :executing="viewRenameExecuting"
+          @edit="editSidebarTableRenameDraft"
+          @validate="validateSidebarTableRenameDrafts()"
+          @reload="validateSidebarTableRenameDrafts()"
+        />
+        <pre v-else-if="renameObjectPreviewSql" class="max-h-32 min-w-0 max-w-full overflow-auto rounded bg-muted p-3 text-xs whitespace-pre-wrap" v-html="highlight(renameObjectPreviewSql)"></pre>
+        <p v-if="renameObjectWarning" class="min-w-0 max-w-full text-sm text-amber-600 dark:text-amber-400">{{ renameObjectWarning }}</p>
         <p v-if="renameObjectError" class="min-w-0 max-w-full overflow-x-auto text-sm text-destructive">{{ renameObjectError }}</p>
       </div>
       <DialogFooter>
         <Button variant="outline" @click="showRenameObjectDialog = false">{{ t("dangerDialog.cancel") }}</Button>
-        <Button :disabled="!renameObjectName.trim() || renameObjectName.trim() === node.label" @click="confirmRenameObject">
+        <Button
+          :disabled="!renameObjectName.trim() || renameObjectName.trim() === node.label || viewRenameExecuting || (isOracleViewRename && !viewRenamePlan?.executable) || (isOracleRoutineRename && !routineRenamePlan?.executable) || (isOracleTableRename && !tableRenamePlan?.executable)"
+          @click="confirmRenameObject"
+        >
           {{ t("contextMenu.renameObject") }}
         </Button>
       </DialogFooter>
@@ -354,6 +449,23 @@ watch(
         <Button :disabled="cloneMongoCollectionLoading || !cloneMongoCollectionName || cloneMongoCollectionName === node.label" @click="confirmCloneMongoCollection">
           <Loader2 v-if="cloneMongoCollectionLoading" class="mr-2 h-4 w-4 animate-spin" />
           {{ t("dangerDialog.confirm") }}
+        </Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
+
+  <Dialog v-model:open="showCreateMongoCollectionDialog">
+    <DialogContent class="sm:max-w-[400px]" :show-close-button="!createMongoCollectionLoading" @escape-key-down="preventCreateMongoCollectionDialogDismiss" @interact-outside="preventCreateMongoCollectionDialogDismiss">
+      <DialogHeader>
+        <DialogTitle>{{ t("contextMenu.createCollection") }}</DialogTitle>
+      </DialogHeader>
+      <Input v-model="createMongoCollectionName" :placeholder="t('contextMenu.createCollectionNamePlaceholder')" :disabled="createMongoCollectionLoading" @keydown.enter.prevent="confirmCreateMongoCollection" />
+      <p v-if="createMongoCollectionError" class="min-w-0 max-w-full overflow-x-auto text-sm text-destructive">{{ createMongoCollectionError }}</p>
+      <DialogFooter>
+        <Button variant="outline" :disabled="createMongoCollectionLoading" @click="showCreateMongoCollectionDialog = false">{{ t("dangerDialog.cancel") }}</Button>
+        <Button :disabled="createMongoCollectionLoading || !createMongoCollectionName" @click="confirmCreateMongoCollection">
+          <Loader2 v-if="createMongoCollectionLoading" class="mr-2 h-4 w-4 animate-spin" />
+          {{ t("contextMenu.createCollection") }}
         </Button>
       </DialogFooter>
     </DialogContent>
@@ -487,7 +599,7 @@ watch(
         <pre v-else class="max-h-[56vh] min-h-64 overflow-auto rounded bg-muted p-3 text-xs whitespace-pre-wrap" v-html="highlight(structurePreviewSql)"></pre>
       </div>
       <DialogFooter>
-        <DdlStorageToggle :database-type="structurePreviewDdlStorageType" :disabled="isLoadingStructurePreview || !!structurePreviewError" class="mr-auto" />
+        <DdlStorageToggle :database-type="structurePreviewDdlStorageType" :disabled="isLoadingStructurePreview" :preferences="previewDdlPreferences" @update:preferences="updatePreviewDdlPreferences" class="mr-auto" />
         <Button variant="outline" @click="showStructurePreviewDialog = false">{{ t("dangerDialog.cancel") }}</Button>
         <Button variant="outline" :disabled="isLoadingStructurePreview || !structurePreviewSql" @click="copyStructurePreview">
           <Clipboard class="h-4 w-4" />
@@ -536,7 +648,7 @@ watch(
   <Dialog v-model:open="showPasteDialog">
     <DialogContent class="sm:max-w-[500px]">
       <DialogHeader>
-        <DialogTitle>{{ pasteTableEntries.length > 1 ? t("contextMenu.batchPasteTitle") : t("contextMenu.pasteTableConfirmTitle") }}</DialogTitle>
+        <DialogTitle>{{ pasteTableFromClipboard ? (pasteTableEntries.length > 1 ? t("contextMenu.batchPasteTitle") : t("contextMenu.pasteTableConfirmTitle")) : t("contextMenu.duplicateNameTitle") }}</DialogTitle>
       </DialogHeader>
       <div class="space-y-4">
         <div class="flex gap-2">
@@ -574,19 +686,20 @@ watch(
         <DialogTitle>{{ t("contextMenu.createDatabase") }}</DialogTitle>
       </DialogHeader>
       <Input v-model="createDatabaseName" :placeholder="t('contextMenu.createDatabaseNamePlaceholder')" @keydown.enter.prevent="confirmCreateDatabase" />
-      <div v-if="canSetCreateDatabaseCharset" class="grid gap-2">
+      <div v-if="canSetCreateDatabaseCharset || canSetCreatePostgresEncoding" class="grid gap-2">
         <div class="grid gap-1.5">
           <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCharset") }}</label>
           <SearchableSelect
             :model-value="createDatabaseCharset"
             :options="createDatabaseCharsetOptions"
-            :placeholder="t('contextMenu.createDatabaseCharsetPlaceholder')"
+            :placeholder="t(canSetCreatePostgresEncoding ? 'common.default' : 'contextMenu.createDatabaseCharsetPlaceholder')"
             :search-placeholder="t('contextMenu.createDatabaseCharsetSearchPlaceholder')"
             :empty-text="t('contextMenu.createDatabaseCharsetEmpty')"
             :loading-text="t('contextMenu.createDatabaseCharsetLoading')"
             :loading="createDatabaseCharsetLoading"
             :normalize-custom="normalizeCreateDatabaseCharset"
-            allow-custom
+            :allow-custom="!canSetCreatePostgresEncoding"
+            :display-name="(value) => value || t('common.default')"
             trigger-variant="outline"
             trigger-class="h-9 w-full max-w-none justify-between border bg-background px-3 text-sm shadow-xs hover:bg-accent"
             content-class="w-[var(--reka-popover-trigger-width)]"
@@ -596,6 +709,7 @@ watch(
               <span class="truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
             </template>
           </SearchableSelect>
+          <p v-if="canSetCreatePostgresEncoding" class="text-xs text-muted-foreground">{{ t("contextMenu.createPostgresDatabaseEncodingHint") }}</p>
         </div>
         <!-- The gbase8s locale path has no collations; only show the picker when the selected
              charset actually has collation options (MySQL always does). -->
@@ -874,6 +988,10 @@ watch(
       </DialogHeader>
       <pre class="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-destructive/5 p-3 text-sm text-destructive">{{ compileErrorMessage }}</pre>
       <DialogFooter>
+        <Button v-if="controller.hasTriggerActionFeedback" variant="outline" :disabled="controller.triggerRecoveryBusy" :aria-busy="controller.triggerRecoveryBusy" @click="controller.refreshTriggerActionFeedback()">
+          <Loader2 v-if="controller.triggerRecoveryBusy" class="mr-2 size-4 animate-spin" aria-hidden="true" />{{ t("oracleTrigger.verifyReadOnly") }}
+        </Button>
+        <Button v-if="controller.hasTriggerActionFeedback" variant="outline" @click="controller.viewTriggerActionSource()">{{ t("contextMenu.viewSource") }}</Button>
         <Button @click="showCompileErrorDialog = false">{{ t("common.close") }}</Button>
       </DialogFooter>
     </DialogContent>
