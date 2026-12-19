@@ -7551,6 +7551,55 @@ fn preserve_saved_mqtt_topics(tx: &Transaction<'_>, config: &mut ConnectionConfi
     Ok(())
 }
 
+fn check_import_timeout_migration(conn: &Connection) -> Result<(), String> {
+    let has_connections: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM connections)", [], |row| row.get(0))
+        .map_err(|_| "CONNECTION_STORE_ERROR".to_string())?;
+    if !has_connections {
+        return Ok(());
+    }
+    let settings: Option<String> = conn
+        .query_row("SELECT value_json FROM app_state WHERE key=?1", [APP_STATE_EDITOR_SETTINGS_KEY], |row| row.get(0))
+        .optional()
+        .map_err(|_| "CONNECTION_STORE_ERROR".to_string())?;
+    let settings: serde_json::Value = settings
+        .map(|value| serde_json::from_str(&value).map_err(|_| "CONNECTION_STORE_ERROR".to_string()))
+        .transpose()?
+        .unwrap_or(serde_json::Value::Null);
+    // The legacy queryTimeoutInheritanceMigrationVersion maps to version 1,
+    // even if its numeric value is greater. Only the current field proves v2.
+    if settings["timeoutInheritanceMigrationVersion"].as_f64().is_some_and(|version| version >= 2.0) {
+        return Ok(());
+    }
+    Err("TIMEOUT_MIGRATION_REQUIRED: Open this profile in DBX desktop to finish timeout-inheritance migration before importing explicit timeout flags.".into())
+}
+
+fn ensure_unique_connection_name_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    name: &str,
+    except_id: Option<&str>,
+) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("INVALID_CONNECTION: connection name must not be empty".to_string());
+    }
+    let mut statement = tx.prepare("SELECT id, config_json FROM connections").map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        let (id, json) = row.map_err(|error| error.to_string())?;
+        if except_id == Some(id.as_str()) {
+            continue;
+        }
+        let existing: ConnectionConfig =
+            serde_json::from_str(&json).map_err(|_| "CONNECTION_LOAD_ERROR: invalid saved connection".to_string())?;
+        if existing.name.trim().to_lowercase() == name.trim().to_lowercase() {
+            return Err("CONNECTION_ALREADY_EXISTS: connection name already exists".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn persist_connection_in_tx(
     tx: &rusqlite::Transaction<'_>,
     codec: &SecretCodec,
@@ -8297,19 +8346,6 @@ impl Storage {
                 tx.execute("DELETE FROM state_store WHERE key = ?1", [mqtt_history_key]).map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())
-        })
-        .await
-    }
-
-    pub async fn add_connection_for_mcp(&self, config: ConnectionConfig) -> Result<ConnectionConfig, String> {
-        let config = config.canonicalized();
-        let codec = self.secret_codec_for_write(connection_config_has_inline_secrets(&config)).await?;
-        self.with_conn(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-            ensure_mcp_connection_change_allowed_in_tx(&tx, None)?;
-            persist_connection_in_tx(&tx, &codec, &config)?;
-            tx.commit().map_err(|e| e.to_string())?;
-            Ok(config)
         })
         .await
     }
