@@ -85,6 +85,8 @@ impl Storage {
             secret_codec_cache: Arc::new(Mutex::new(None)),
             secret_key_error_cache: Arc::new(Mutex::new(None)),
             migration_failure: Arc::new(Mutex::new(None)),
+            desktop_credential_recovery: false,
+            credential_reset_confirmation: Arc::new(Mutex::new(None)),
         })
     }
 
