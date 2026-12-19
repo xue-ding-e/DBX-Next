@@ -43,6 +43,15 @@ pub struct UpdateDownloadProgress {
     pub version: String,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateDownloadState {
+    Idle,
+    Downloading { attempt_id: String, version: String, progress: Option<UpdateDownloadProgress> },
+    Ready { update: DownloadedUpdate },
+    Installing,
+}
+
 #[derive(Default)]
 struct UpdateDownloadProgressGate {
     last_visible_percentage: Option<u128>,
@@ -127,6 +136,18 @@ pub struct PendingUpdateState {
 }
 
 impl PendingUpdateState {
+    fn download_state(&self) -> Result<UpdateDownloadState, String> {
+        let pending = self.pending.lock().map_err(|_| "Update state is unavailable.".to_string())?;
+        Ok(match pending.as_ref() {
+            None => UpdateDownloadState::Idle,
+            Some(PendingUpdate::Downloading(_)) => {
+                UpdateDownloadState::Downloading { attempt_id: String::new(), version: String::new(), progress: None }
+            }
+            Some(PendingUpdate::Ready(cached)) => UpdateDownloadState::Ready { update: cached.record.info.clone() },
+            Some(PendingUpdate::Installing) => UpdateDownloadState::Installing,
+        })
+    }
+
     fn begin_download(&self) -> Result<Arc<DownloadCancellation>, String> {
         let mut pending = self.pending.lock().map_err(|_| "Update state is unavailable.".to_string())?;
         if pending.is_some() {
@@ -371,6 +392,21 @@ pub async fn fetch_changelog(lang: Option<String>) -> Result<dbx_core::changelog
 }
 
 #[tauri::command]
+pub async fn fetch_changelog_index(lang: Option<String>) -> Result<dbx_core::changelog::ChangelogIndex, String> {
+    let lang = lang.unwrap_or_else(|| "en".to_string());
+    dbx_core::changelog::fetch_changelog_index(&lang).await
+}
+
+#[tauri::command]
+pub async fn fetch_changelog_release(
+    lang: Option<String>,
+    tag: String,
+) -> Result<dbx_core::changelog::ChangelogRelease, String> {
+    let lang = lang.unwrap_or_else(|| "en".to_string());
+    dbx_core::changelog::fetch_changelog_release(&lang, &tag).await
+}
+
+#[tauri::command]
 pub async fn get_system_proxy_url() -> Option<String> {
     tauri::async_runtime::spawn_blocking(dbx_core::update::system_proxy_url).await.ok().flatten()
 }
@@ -378,6 +414,11 @@ pub async fn get_system_proxy_url() -> Option<String> {
 #[tauri::command]
 pub fn cancel_update_download(state: tauri::State<'_, PendingUpdateState>) {
     state.cancel_download();
+}
+
+#[tauri::command(async)]
+pub fn get_update_download_state(state: tauri::State<'_, PendingUpdateState>) -> Result<UpdateDownloadState, String> {
+    state.download_state()
 }
 
 fn package_kind(app: &AppHandle) -> Result<String, String> {
