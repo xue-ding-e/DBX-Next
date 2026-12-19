@@ -16,7 +16,7 @@ dbx connections import --file export.json --yes --json
 dbx connections remove <id-or-name> --yes --json
 ```
 
-`doctor` reports connection storage and Desktop bridge health. `capabilities` identifies direct-query and bridge-required database types. Connection listings and details omit secrets. Configuration mutations require an explicit user request and a writable global MCP policy; write flags cannot override it. JSON files must be owner-only on Unix; `--file -` accepts non-terminal stdin. Never put credentials in command arguments. Updates preserve omitted fields and credentials: `{"password":""}` clears the saved password, and null clears `database` or `driver_profile`. Removal requires confirmation and cannot be undone by the CLI.
+`doctor` reports connection storage and Desktop bridge health. `capabilities` identifies direct-query and bridge-required database types, and reports the `plugins` and `tools` command surface when this CLI build supports them. Connection listings and details omit secrets. Configuration mutations require an explicit user request and a writable global MCP policy; write flags cannot override it. JSON files must be owner-only on Unix; `--file -` accepts non-terminal stdin. Never put credentials in command arguments. Updates preserve omitted fields and credentials: `{"password":""}` clears the saved password, and null clears `database` or `driver_profile`. Removal requires confirmation and cannot be undone by the CLI.
 
 ### Import existing DBX exports
 
@@ -38,11 +38,36 @@ dbx schema describe <connection> <table> --schema <schema> --database <database>
 ```bash
 dbx query <connection> "SELECT ..." --limit 50 --timeout 10s --json
 dbx query <connection> --file ./query.sql --limit 50 --timeout 10s --json
+dbx query <connection> --file ./script.sql --single-transaction --json
 ```
 
 Set `DBX_CONNECTION` to omit the connection argument from `query` and `context` commands. If SQL begins with a dash, place `--` before the SQL argument.
 
+Multi-statement scripts return one result per statement. Add `--single-transaction` when the whole script must commit or roll back as one unit; it is not a substitute for an explicit write approval.
+
 Writes require `--allow-writes`. Dangerous SQL such as `DROP`, `TRUNCATE`, and `ALTER` requires both `--allow-writes` and `--allow-dangerous-sql`.
+
+## Plugins and Tools
+
+```bash
+dbx plugins list --json
+dbx plugins tools <plugin-id> --json
+dbx plugins call <plugin-id> <tool> '<JSON>' --connection <id-or-name> --json
+dbx plugins call <plugin-id> <tool> --file ./args.json --connection <id-or-name> --json
+dbx plugins call <plugin-id> <tool> --file - --connection <id-or-name> --json
+dbx tools list --filter <name> --json
+dbx tools call <tool> '<JSON>' --json
+```
+
+`dbx plugins` is the native plugin path: it needs no MCP client and does not consult the
+saved MCP policy. `dbx tools` exposes the merged built-in MCP and plugin tool surface and
+does enforce that policy, so the same operation can be allowed by one path and blocked by
+the other. `dbx plugins tools` prints each tool's `inputSchema` and `readOnly` flag; read
+them before building arguments. Pass plugin arguments as one JSON object, inline or
+through `--file`. `--connection` binds a saved connection that belongs to the plugin and
+injects its endpoint and credentials; never put secrets in arguments. Plugin calls are
+read-only by default; `--allow-writes` enables mutations and `--allow-dangerous` covers
+destructive operations.
 
 ## Prompt Context
 
@@ -82,4 +107,4 @@ dbx agent setup --force
 dbx agent setup --skills-dir /custom/skills/root
 ```
 
-The CLI contains the official DBX Skill. `setup` installs or updates its DBX-managed files under `~/.agents/skills/dbx` by default. It refuses to replace unmanaged or locally modified files unless `--force` is supplied. `status` does not modify files.
+The CLI contains the official DBX Skill. `setup` installs or updates its DBX-managed files under `~/.agents/skills/dbx` by default. It refuses to replace unmanaged or locally modified files unless `--force` is supplied. `status` does not modify files. `status --json` reports `bundledVersion` (what this CLI embeds) separately from `installedVersion`, so a stale CLI can be identified instead of silently installing an older skill.

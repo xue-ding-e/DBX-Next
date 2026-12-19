@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{json_string, CliError, OutputFormat};
 
 const SKILL_NAME: &str = "dbx";
-const SKILL_VERSION: &str = "1.2.0";
+const SKILL_VERSION: &str = "1.3.0";
 const STATE_FILE_NAME: &str = ".dbx-managed.json";
 const STATE_SCHEMA_VERSION: u8 = 1;
 
@@ -25,6 +25,10 @@ const EMBEDDED_FILES: &[EmbeddedFile] = &[
     EmbeddedFile {
         relative_path: "references/commands.md",
         contents: include_str!("../../../skills/dbx/references/commands.md"),
+    },
+    EmbeddedFile {
+        relative_path: "references/plugins.md",
+        contents: include_str!("../../../skills/dbx/references/plugins.md"),
     },
     EmbeddedFile {
         relative_path: "references/safety.md",
@@ -396,6 +400,11 @@ mod tests {
             "dbx dbml",
             "dbx docs",
             "dbx open",
+            "dbx plugins list",
+            "dbx plugins tools",
+            "dbx plugins call",
+            "dbx tools list",
+            "dbx tools call",
         ] {
             assert!(commands.contains(command), "command reference is missing {command}");
         }
@@ -411,6 +420,7 @@ mod tests {
         assert_eq!(output["bundledVersion"], SKILL_VERSION);
         assert!(directory.path().join("dbx/SKILL.md").exists());
         assert!(directory.path().join("dbx/references/commands.md").exists());
+        assert!(directory.path().join("dbx/references/plugins.md").exists());
         assert!(directory.path().join(format!("dbx/{STATE_FILE_NAME}")).exists());
     }
 

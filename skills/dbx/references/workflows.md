@@ -16,6 +16,15 @@
 3. Use the returned schema context to write or review SQL.
 4. Execute the resulting query only if the user requested execution.
 
+## Triage a Plugin-Backed Service
+
+1. Run `dbx plugins list --json` and match the user's target to an exact plugin `id`; read `status` and `diagnostic` before going further.
+2. Run `dbx plugins tools <plugin-id> --json` and pick the narrowest read-only tool that answers the question.
+3. Bind the saved connection with `--connection` and call the tool with `--json`.
+4. Narrow progressively instead of dumping everything: for NATS, start with `nats_overview`, then the specific stream, consumer, bucket, or object.
+5. Report the plugin ID, connection name, tool, arguments, and the fields you relied on. Mark truncated or paginated results as incomplete.
+6. Treat every mutation or side-effecting call as a separate explicit approval, even when the CLI would accept it.
+
 ## Compare Schemas
 
 1. Describe the source table with `dbx schema describe`.

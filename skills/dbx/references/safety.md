@@ -32,6 +32,15 @@ If DBX returns `SQL_BLOCKED`, a production restriction, or a read-only error:
 
 Explicit transaction statements and stateful multi-step sessions are not supported by `dbx query`. Use DBX MCP stateful sessions or the DBX editor when the task genuinely requires a pinned session.
 
+## Plugin Tools
+
+- Discover before calling: `dbx plugins tools <plugin-id> --json`. Trust the tool's `readOnly` flag over its name.
+- Treat any side-effecting tool as a write: message publish or request, subscribe (especially with a queue group, which diverts work from other consumers), KV or object writes, stream save, purge, or delete. Obtain approval for the exact plugin, connection, and JSON payload first.
+- Bind credentials with `--connection <id-or-name>`. Do not place endpoints, passwords, or tokens in plugin arguments, and do not echo a plugin payload that may contain secrets.
+- `dbx tools call` enforces the saved MCP policy. Do not relax that policy, an allowlist, or a connection scope to make a call succeed.
+- Bounded snapshot tools such as `nats_subscribe` and `nats_kv_watch` collect a snapshot and stop themselves. Do not present them as continuous monitoring, and do not start a feed you cannot stop.
+- When a plugin call is rejected, report the plugin status and diagnostic. Do not fall back to a raw protocol client, a language driver, or direct storage access.
+
 ## Connection Bundle Imports
 
 - Preview the exact export with `dbx connections import --file <path> --json`; add `--yes` only after the user approves applying that reviewed file
