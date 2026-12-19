@@ -2,6 +2,8 @@ name: DBX-Next Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
@@ -39,6 +41,8 @@ jobs:
       source: ${{ steps.version.outputs.source }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -48,33 +52,55 @@ jobs:
       - name: Check tag, source and package versions
         id: version
         env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          REQUESTED_REF: ${{ github.ref_type == 'tag' && github.ref || inputs.source_ref }}
-          PUBLISH: ${{ (github.ref_type == 'tag' || inputs.publish) && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REQUESTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.tag || '') }}
+          REQUESTED_REF: ${{ github.ref_type == 'tag' && github.ref || (github.event_name == 'workflow_dispatch' && inputs.source_ref || github.ref) }}
+          REQUESTED_PUBLISH: ${{ (github.ref_type == 'tag' || inputs.publish) && 'true' || 'false' }}
         shell: bash
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          source=$(git rev-parse --verify --end-of-options "$REQUESTED_REF^{commit}")
-          if [[ "$PUBLISH" == true ]]; then
+          set -euo pipefail
+          source=$(git rev-parse --verify --end-of-options "$REQUESTED_REF"^{commit})
+          version=$(git show "$source:package.json" | jq -er '.version')
+          release_tag="$REQUESTED_TAG"
+          if [[ -z "$release_tag" ]]; then release_tag="v$version"; fi
+          [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "v$version" == "$release_tag" ]]
+          [[ "$(git show "$source:src-tauri/tauri.conf.json" | jq -er '.version')" == "$version" ]]
+
+          if [[ "$REQUESTED_PUBLISH" == true ]]; then
             git merge-base --is-ancestor "$source" HEAD
           else
-            # A build-only dispatch can qualify a candidate based on main before integration.
             git merge-base --is-ancestor HEAD "$source" || git merge-base --is-ancestor "$source" HEAD
           fi
-          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
-            [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source" ]]
+
+          build=true
+          publish="$REQUESTED_PUBLISH"
+          if [[ "$EVENT_NAME" == push && "$REF_TYPE" == branch ]]; then
+            if git ls-remote --exit-code --refs origin "refs/tags/$release_tag" >/dev/null 2>&1; then
+              echo "Release $release_tag already exists. Skipping this main push."
+              build=false
+              publish=false
+            else
+              publish=true
+            fi
           fi
-          version=$(git show "$source:package.json" | jq -er '.version')
-          [[ "v$version" == "$RELEASE_TAG" ]]
-          [[ "$(git show "$source:src-tauri/tauri.conf.json" | jq -er '.version')" == "$version" ]]
+
+          if git show-ref --verify --quiet "refs/tags/$release_tag"; then
+            [[ "$(git rev-parse "refs/tags/$release_tag"^{commit}")" == "$source" ]]
+          fi
+
           {
             echo "source=$source"
-            echo "tag=$RELEASE_TAG"
+            echo "tag=$release_tag"
             echo "version=$version"
+            echo "build=$build"
+            echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
   cli:
     name: Build CLI
+    if: needs.resolve.outputs.build == 'true'
     needs: resolve
     runs-on: windows-2022
     timeout-minutes: 60
@@ -128,6 +154,7 @@ jobs:
 
   desktop:
     name: Build Desktop
+    if: needs.resolve.outputs.build == 'true'
     needs: resolve
     runs-on: windows-2022
     timeout-minutes: 90
@@ -234,6 +261,7 @@ jobs:
 
   bundle:
     name: Assemble the signed release
+    if: needs.resolve.outputs.build == 'true'
     needs: [resolve, cli, desktop]
     runs-on: windows-2022
     timeout-minutes: 30
@@ -372,7 +400,7 @@ jobs:
 
   publish:
     name: Publish Release
-    if: github.ref_type == 'tag' || inputs.publish
+    if: needs.resolve.outputs.publish == 'true'
     needs: [resolve, bundle]
     runs-on: windows-2022
     timeout-minutes: 15

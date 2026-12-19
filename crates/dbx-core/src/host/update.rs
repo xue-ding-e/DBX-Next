@@ -2,13 +2,8 @@ pub use dbx_platform::version::{base_version, is_newer_version, normalize_versio
 
 use serde::{Deserialize, Serialize};
 
-const LATEST_JSON_GITHUB_PATH: &str = "https://github.com/t8y2/dbx/releases/latest/download/latest.json";
-const LATEST_JSON_R2_PATH: &str = "releases/latest/latest.json";
-const LATEST_JSON_STABLE_R2_PATH: &str = "releases/stable/latest.json";
-const LATEST_JSON_BETA_R2_PATH: &str = "releases/beta/latest.json";
-const LATEST_JSON_CNB_PATH: &str = "https://cnb.cool/dbxio.com/dbx/-/releases/latest/download/latest.json";
-const LATEST_EN_NOTES_R2_PATH: &str = "changelog/latest-en.json";
-const GITHUB_RELEASE_API_PREFIX: &str = "https://api.github.com/repos/t8y2/dbx/releases/tags/v";
+const LATEST_JSON_GITHUB_PATH: &str = "https://github.com/xue-ding-e/DBX-Next/releases/latest/download/latest.json";
+const GITHUB_RELEASE_API_PREFIX: &str = "https://api.github.com/repos/xue-ding-e/DBX-Next/releases/tags/v";
 
 fn default_promoted() -> bool {
     true
@@ -95,11 +90,6 @@ pub async fn fetch_latest_release_for_channel(
         release.github = Some(github);
     }
     // 非中文界面用户额外拉取英文 release notes；失败/版本不匹配则保持 None，上层回退中文。
-    if !is_chinese_locale(locale) {
-        if let Ok(notes_en) = fetch_latest_release_notes_en(&client, &identity_version).await {
-            release.notes_en = Some(notes_en);
-        }
-    }
     Ok(release)
 }
 
@@ -177,68 +167,8 @@ async fn fetch_release_candidate(client: &reqwest::Client, url: &str) -> Result<
     response.json::<TauriRelease>().await.map_err(|error| format!("Failed to parse update response: {error}"))
 }
 
-fn update_check_candidates(source: crate::DownloadSource, channel: UpdateChannel) -> Vec<String> {
-    let official = official_update_check_candidates(channel);
-    let cnb = cnb_update_check_candidates(channel);
-    // The selected source is always tried first; the other source stays as a fallback.
-    match source {
-        crate::DownloadSource::Official => official.into_iter().chain(cnb).collect(),
-        crate::DownloadSource::Cnb => cnb.into_iter().chain(official).collect(),
-    }
-}
-
-fn official_update_check_candidates(channel: UpdateChannel) -> Vec<String> {
-    let r2_path = match channel {
-        UpdateChannel::Stable => LATEST_JSON_STABLE_R2_PATH,
-        UpdateChannel::Beta => LATEST_JSON_BETA_R2_PATH,
-    };
-    if matches!(channel, UpdateChannel::Beta) {
-        vec![format!("{}{}", crate::R2_CDN_BASE, r2_path)]
-    } else {
-        vec![
-            format!("{}{}", crate::R2_CDN_BASE, r2_path),
-            format!("{}{LATEST_JSON_R2_PATH}", crate::R2_CDN_BASE),
-            LATEST_JSON_GITHUB_PATH.to_string(),
-        ]
-    }
-}
-
-fn cnb_update_check_candidates(channel: UpdateChannel) -> Vec<String> {
-    // CNB only mirrors stable releases; beta checks stay on the official R2 beta manifest.
-    if matches!(channel, UpdateChannel::Beta) {
-        Vec::new()
-    } else {
-        vec![LATEST_JSON_CNB_PATH.to_string()]
-    }
-}
-
-// 拉取 R2 上的英文 release notes（仅最新版本）。version 必须与 latest.json 的 version 一致才采用，
-// 防止 sync-changelog 尚未更新时拿到旧版本英文 notes。
-async fn fetch_latest_release_notes_en(client: &reqwest::Client, expected_version: &str) -> Result<String, String> {
-    let url = format!("{}{LATEST_EN_NOTES_R2_PATH}", crate::R2_CDN_BASE);
-    let resp = client
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, "dbx-update-checker")
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Failed to fetch English release notes: {e}"))?;
-    let data: LatestEnNotes = resp.json().await.map_err(|e| format!("Failed to parse English release notes: {e}"))?;
-    if normalize_version(&data.version) == normalize_version(expected_version) {
-        Ok(data.notes)
-    } else {
-        Err(format!("English release notes version {} mismatch expected {}", data.version, expected_version))
-    }
-}
-
-fn is_chinese_locale(locale: &str) -> bool {
-    locale == "zh-CN" || locale == "zh-TW"
-}
-
-#[derive(Debug, Deserialize)]
-struct LatestEnNotes {
-    version: String,
-    notes: String,
+fn update_check_candidates(_source: crate::DownloadSource, _channel: UpdateChannel) -> Vec<String> {
+    vec![LATEST_JSON_GITHUB_PATH.to_string()]
 }
 
 fn build_update_http_client() -> Result<reqwest::Client, String> {
@@ -290,7 +220,7 @@ pub fn build_update_info(release: TauriRelease, current_version: &str) -> Update
     let release_url = github
         .and_then(|metadata| non_empty(metadata.html_url.as_deref()))
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("https://github.com/t8y2/dbx/releases/tag/{release_tag}"));
+        .unwrap_or_else(|| format!("https://github.com/xue-ding-e/DBX-Next/releases/tag/{release_tag}"));
     UpdateInfo {
         update_available,
         portable_mode: false,
@@ -408,7 +338,7 @@ mod tests {
               "jdbc_plugin": {
                 "version": "0.1.3",
                 "protocol_version": 1,
-                "url": "https://github.com/t8y2/dbx/releases/latest/download/dbx-jdbc-plugin-latest.zip"
+                "url": "https://github.com/xue-ding-e/DBX-Next/releases/latest/download/dbx-jdbc-plugin-latest.zip"
               },
               "platforms": {}
             }"#,
@@ -419,7 +349,10 @@ mod tests {
 
         assert_eq!(jdbc.version, "0.1.3");
         assert_eq!(jdbc.protocol_version, 1);
-        assert_eq!(jdbc.url, "https://github.com/t8y2/dbx/releases/latest/download/dbx-jdbc-plugin-latest.zip");
+        assert_eq!(
+            jdbc.url,
+            "https://github.com/xue-ding-e/DBX-Next/releases/latest/download/dbx-jdbc-plugin-latest.zip"
+        );
         assert_eq!(release.channel, UpdateChannel::Stable);
         assert!(release.is_promoted);
     }
@@ -459,7 +392,7 @@ mod tests {
             jdbc_plugin: None,
             github: Some(GithubReleaseMetadata {
                 name: Some("DBX v0.5.3".to_string()),
-                html_url: Some("https://github.com/t8y2/dbx/releases/tag/v0.5.3".to_string()),
+                html_url: Some("https://github.com/xue-ding-e/DBX-Next/releases/tag/v0.5.3".to_string()),
                 body: Some("### 新功能\n\n真实发布说明".to_string()),
             }),
             notes_en: None,
@@ -468,7 +401,7 @@ mod tests {
         let info = build_update_info(release, "0.5.2");
 
         assert_eq!(info.release_name, "DBX v0.5.3");
-        assert_eq!(info.release_url, "https://github.com/t8y2/dbx/releases/tag/v0.5.3");
+        assert_eq!(info.release_url, "https://github.com/xue-ding-e/DBX-Next/releases/tag/v0.5.3");
         assert_eq!(info.release_notes, "### 新功能\n\n真实发布说明");
         assert!(!info.portable_mode);
     }
@@ -486,7 +419,7 @@ mod tests {
             jdbc_plugin: None,
             github: Some(GithubReleaseMetadata {
                 name: Some("DBX v0.5.3".to_string()),
-                html_url: Some("https://github.com/t8y2/dbx/releases/tag/v0.5.3".to_string()),
+                html_url: Some("https://github.com/xue-ding-e/DBX-Next/releases/tag/v0.5.3".to_string()),
                 body: Some("### 新功能\n\n真实发布说明".to_string()),
             }),
             notes_en: Some("### New Features\n\nReal release notes".to_string()),
@@ -532,7 +465,7 @@ mod tests {
 
         let info = build_update_info(release, "0.6.59");
 
-        assert_eq!(info.release_url, "https://github.com/t8y2/dbx/releases/tag/v0.6.60-beta.20261028.1");
+        assert_eq!(info.release_url, "https://github.com/xue-ding-e/DBX-Next/releases/tag/v0.6.60-beta.20261028.1");
     }
 
     #[test]
@@ -760,31 +693,10 @@ mod tests {
 
     #[test]
     fn update_check_candidates_follow_selected_source() {
-        assert_eq!(
-            super::update_check_candidates(crate::DownloadSource::Official, UpdateChannel::Stable),
-            vec![
-                "https://dl.dbxio.com/releases/stable/latest.json",
-                "https://dl.dbxio.com/releases/latest/latest.json",
-                "https://github.com/t8y2/dbx/releases/latest/download/latest.json",
-                "https://cnb.cool/dbxio.com/dbx/-/releases/latest/download/latest.json",
-            ]
-        );
-        assert_eq!(
-            super::update_check_candidates(crate::DownloadSource::Cnb, UpdateChannel::Stable),
-            vec![
-                "https://cnb.cool/dbxio.com/dbx/-/releases/latest/download/latest.json",
-                "https://dl.dbxio.com/releases/stable/latest.json",
-                "https://dl.dbxio.com/releases/latest/latest.json",
-                "https://github.com/t8y2/dbx/releases/latest/download/latest.json",
-            ]
-        );
-        assert_eq!(
-            super::update_check_candidates(crate::DownloadSource::Official, UpdateChannel::Beta),
-            vec!["https://dl.dbxio.com/releases/beta/latest.json"]
-        );
-        assert_eq!(
-            super::update_check_candidates(crate::DownloadSource::Cnb, UpdateChannel::Beta),
-            vec!["https://dl.dbxio.com/releases/beta/latest.json"]
-        );
+        let expected = vec![LATEST_JSON_GITHUB_PATH.to_string()];
+        assert_eq!(super::update_check_candidates(crate::DownloadSource::Official, UpdateChannel::Stable), expected);
+        assert_eq!(super::update_check_candidates(crate::DownloadSource::Cnb, UpdateChannel::Stable), expected);
+        assert_eq!(super::update_check_candidates(crate::DownloadSource::Official, UpdateChannel::Beta), expected);
+        assert_eq!(super::update_check_candidates(crate::DownloadSource::Cnb, UpdateChannel::Beta), expected);
     }
 }
