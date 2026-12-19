@@ -87,7 +87,9 @@ jobs:
           fi
 
           if git show-ref --verify --quiet "refs/tags/$release_tag"; then
-            [[ "$(git rev-parse "refs/tags/$release_tag"^{commit}")" == "$source" ]]
+            tag_ref="refs/tags/$release_tag"
+            tag_commit=$(git rev-parse --verify --end-of-options "$tag_ref"^{commit})
+            [[ "$tag_commit" == "$source" ]]
           fi
 
           {
