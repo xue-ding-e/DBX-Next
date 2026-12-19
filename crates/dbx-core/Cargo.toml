@@ -75,6 +75,8 @@ aes-gcm = "0.10"
 aes = "0.8"
 cbc = "0.1"
 argon2 = "0.5"
+pbkdf2 = "0.12"
+zeroize = "1"
 # macOS/Windows keychain backend. The crate's own Linux backend requires
 # C libdbus (cannot cross-compile); Linux uses the secret-service crate below
 # with the same on-disk attribute layout instead.
@@ -117,6 +119,4 @@ nix = { version = "0.31.3", features = ["user"] }
 # directly so zigbuild targets need no system libdbus. Attribute names match
 # what the keyring crate writes (target/service/username) for interop.
 secret-service = { version = "4.0", optional = true, default-features = false, features = ["rt-tokio-crypto-rust"] }
-pbkdf2 = "0.12"
-zeroize = "1"
 libc = "0.2"
