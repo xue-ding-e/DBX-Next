@@ -44,6 +44,26 @@ pub const SUPPORTED_PLUGIN_PERMISSIONS: &[&str] = &[
 /// Cap the number of `host.network:<origin>` entries so a manifest cannot bloat
 /// the sandbox CSP or enumerate large origin lists.
 pub const MAX_PLUGIN_NETWORK_ORIGINS: usize = 8;
+pub const MAX_PLUGIN_OPEN_URL_ORIGINS: usize = 8;
+
+/// External navigation is independent of sandbox networking. Exact canonical
+/// origins avoid wildcard, path, user-info, and default-port ambiguities.
+pub fn parse_host_open_url_permission(permission: &str) -> Option<&str> {
+    let origin = permission.strip_prefix("host.openUrl:")?;
+    if origin.len() > 4096 || origin.contains('*') || origin.chars().any(|c| c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let url = reqwest::Url::parse(origin).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.origin().ascii_serialization() != origin
+    {
+        return None;
+    }
+    Some(origin)
+}
+
 /// Bound the `visible_when` / `required_when` expression tree so a hostile
 /// manifest cannot make the host or the dialog evaluator do unbounded work.
 pub const MAX_PLUGIN_FIELD_CONDITION_DEPTH: usize = 8;
@@ -2068,12 +2088,12 @@ fn valid_locale_tag(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_host_network_permission, resolve_safe_plugin_path, validate_connection_actions, validate_contributions,
         PluginCommandAction, PluginCommandContribution, PluginCommandPresentation, PluginCommandRestore,
         PluginCommandReuse, PluginConnectionActionContribution, PluginConnectionProviderContribution,
         PluginContribution, PluginFormFieldBinding, PluginManifest, PluginMcpContribution, PluginMenuItem,
         PluginMenuLocation, PluginMenusContribution, PluginOpenWorkbenchAction, SUPPORTED_PLUGIN_HOST_API_VERSION,
-        SUPPORTED_PLUGIN_PERMISSIONS,
+        SUPPORTED_PLUGIN_PERMISSIONS, parse_host_network_permission, resolve_safe_plugin_path,
+        validate_connection_actions, validate_contributions,
     };
 
     fn context_menu_manifest(menu: &str) -> Result<(tempfile::TempDir, PluginManifest), Box<dyn std::error::Error>> {
@@ -2124,10 +2144,12 @@ mod tests {
         assert!(widened.external_tools);
 
         // Unknown fields inside the contribution reject (frozen contract).
-        assert!(serde_json::from_value::<PluginContribution>(serde_json::json!({
-            "type": "mcp", "id": "x", "entrypoint": "bin/example"
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<PluginContribution>(serde_json::json!({
+                "type": "mcp", "id": "x", "entrypoint": "bin/example"
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2272,11 +2294,15 @@ mod tests {
         assert_eq!(menus.items[2].location, PluginMenuLocation::AppSidebar);
 
         // unknown contribution types, placements and enum values all reject.
-        assert!(serde_json::from_value::<PluginContribution>(serde_json::json!({ "type": "view", "id": "x" })).is_err());
-        assert!(serde_json::from_value::<PluginMenuItem>(serde_json::json!({
-            "location": "statusBar", "command": "x", "group": "primary", "order": 1
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<PluginContribution>(serde_json::json!({ "type": "view", "id": "x" })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<PluginMenuItem>(serde_json::json!({
+                "location": "statusBar", "command": "x", "group": "primary", "order": 1
+            }))
+            .is_err()
+        );
         let panel: PluginCommandAction = serde_json::from_value(serde_json::json!({
             "type": "open-workbench", "workbench": "wb", "presentation": "panel"
         }))
@@ -2471,21 +2497,25 @@ mod tests {
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
 
         // dangling command references reject.
-        let dangling = vec![serde_json::from_value::<PluginContribution>(serde_json::json!({
-            "type": "menus", "id": "entrypoints",
-            "items": [{ "location": "appSidebar", "command": "missing", "group": "primary", "order": 100 }]
-        }))
-        .unwrap()];
+        let dangling = vec![
+            serde_json::from_value::<PluginContribution>(serde_json::json!({
+                "type": "menus", "id": "entrypoints",
+                "items": [{ "location": "appSidebar", "command": "missing", "group": "primary", "order": 100 }]
+            }))
+            .unwrap(),
+        ];
         let mut errors = Vec::new();
         validate_contributions(&dangling, false, true, &plugin_dir, &mut errors);
         assert!(errors.iter().any(|error| error.contains("references missing command 'missing'")), "{errors:?}");
 
         // dangling command workbench references reject.
-        let dangling = vec![serde_json::from_value::<PluginContribution>(serde_json::json!({
-            "type": "command", "id": "cmd", "label": "C",
-            "action": { "type": "open-workbench", "workbench": "missing.workbench" }
-        }))
-        .unwrap()];
+        let dangling = vec![
+            serde_json::from_value::<PluginContribution>(serde_json::json!({
+                "type": "command", "id": "cmd", "label": "C",
+                "action": { "type": "open-workbench", "workbench": "missing.workbench" }
+            }))
+            .unwrap(),
+        ];
         let mut errors = Vec::new();
         validate_contributions(&dangling, false, true, &plugin_dir, &mut errors);
         assert!(errors.iter().any(|error| error.contains("references missing workbench")), "{errors:?}");
@@ -3080,10 +3110,12 @@ mod tests {
         let compatibility = manifest.compatibility(dir.path(), "0.5.68");
 
         assert!(compatibility.errors.iter().any(|error| error.contains("Plugin icon is invalid")));
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("Connection provider 'icons.connection' icon does not exist")));
+        assert!(
+            compatibility
+                .errors
+                .iter()
+                .any(|error| error.contains("Connection provider 'icons.connection' icon does not exist"))
+        );
     }
 
     #[test]
@@ -3128,10 +3160,9 @@ mod tests {
         .unwrap();
         let compatibility = manifest.compatibility(dir.path(), "0.5.68");
 
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("unknown top-level field(s): activation_events")));
+        assert!(
+            compatibility.errors.iter().any(|error| error.contains("unknown top-level field(s): activation_events"))
+        );
 
         let legacy: PluginManifest = serde_json::from_value(serde_json::json!({
             "id": "jdbc",
@@ -3160,14 +3191,15 @@ mod tests {
         .unwrap();
         let compatibility = manifest.compatibility(dir.path(), "0.5.68");
 
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("cannot use legacy executable or drivers fields")));
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("cannot override the legacy protocol_version field")));
+        assert!(
+            compatibility.errors.iter().any(|error| error.contains("cannot use legacy executable or drivers fields"))
+        );
+        assert!(
+            compatibility
+                .errors
+                .iter()
+                .any(|error| error.contains("cannot override the legacy protocol_version field"))
+        );
     }
 
     #[test]
@@ -3596,14 +3628,12 @@ mod tests {
         let compatibility = manifest.compatibility(dir.path(), "0.5.68");
 
         assert!(!compatibility.compatible);
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("visible_when condition one_of cannot be empty")));
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("visible_when references unknown field 'missing'")));
+        assert!(
+            compatibility.errors.iter().any(|error| error.contains("visible_when condition one_of cannot be empty"))
+        );
+        assert!(
+            compatibility.errors.iter().any(|error| error.contains("visible_when references unknown field 'missing'"))
+        );
     }
 
     #[test]
@@ -3692,10 +3722,9 @@ mod tests {
         let compatibility = manifest.compatibility(dir.path(), "0.6.14");
         assert!(!compatibility.compatible);
         assert!(compatibility.errors.iter().any(|error| error.contains("condition all_of cannot be empty")));
-        assert!(compatibility
-            .errors
-            .iter()
-            .any(|error| error.contains("required_when references unknown field 'ghost'")));
+        assert!(
+            compatibility.errors.iter().any(|error| error.contains("required_when references unknown field 'ghost'"))
+        );
     }
 
     /// The SSH plugin asks the host for a key file: desktop hosts store the
@@ -3805,12 +3834,14 @@ mod tests {
     fn rejects_unknown_keys_and_mixed_condition_shapes() {
         // A clause may not smuggle composite keys, and a composite node may not
         // smuggle `field`/`one_of`; both must fail to deserialize.
-        assert!(serde_json::from_value::<super::PluginFieldCondition>(serde_json::json!({
-            "field": "mode",
-            "one_of": ["custom"],
-            "all_of": [{ "field": "mode", "one_of": ["custom"] }]
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<super::PluginFieldCondition>(serde_json::json!({
+                "field": "mode",
+                "one_of": ["custom"],
+                "all_of": [{ "field": "mode", "one_of": ["custom"] }]
+            }))
+            .is_err()
+        );
         assert!(serde_json::from_value::<super::PluginFieldCondition>(serde_json::json!({})).is_err());
         assert!(serde_json::from_value::<super::PluginFieldCondition>(serde_json::json!({ "not": 1 })).is_err());
     }
