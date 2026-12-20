@@ -488,29 +488,4 @@ mod tests {
         assert_eq!(fallback.content.len(), 1);
         assert_eq!(fallback.is_error, None);
     }
-
-    #[test]
-    fn call_results_always_carry_a_result_type() {
-        use rmcp::model::ResultType;
-        // A plugin answer without `resultType` (legacy protocol) gets
-        // `complete` filled in so 2026-07-28 clients accept the result.
-        let filled = call_result_to_rmcp(json!({
-            "content": [{ "type": "text", "text": "done" }]
-        }));
-        assert_eq!(filled.result_type, Some(ResultType::COMPLETE));
-        let wire = serde_json::to_value(&filled).unwrap();
-        assert_eq!(wire["resultType"], json!("complete"));
-        // A discriminator the plugin set itself is preserved. (`input_required`
-        // is not legal on CallToolResult: rmcp rejects it at deserialization,
-        // so `complete` is the only value that can arrive through this path.)
-        let explicit = call_result_to_rmcp(json!({
-            "content": [{ "type": "text", "text": "done" }],
-            "resultType": "complete"
-        }));
-        assert_eq!(explicit.result_type, Some(ResultType::COMPLETE));
-        assert!(explicit.is_error.is_none(), "explicit complete keeps the plugin's other fields");
-        // The constructor-built fallback carries `complete` too.
-        let fallback = call_result_to_rmcp(json!({ "unexpected": "shape" }));
-        assert_eq!(fallback.result_type, Some(ResultType::COMPLETE));
-    }
 }

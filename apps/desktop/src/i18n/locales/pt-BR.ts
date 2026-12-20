@@ -10460,6 +10460,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "Mostrar nomes longos de tabelas, views e coleções por completo, permitindo a rolagem horizontal da barra lateral.",
     sidebarShowGroupConnectionCounts: "Mostrar o número de conexões por grupo",
     sidebarShowGroupConnectionCountsDescription: "Mostra quantas conexões cada grupo da barra lateral contém, incluindo subgrupos. A contagem segue o filtro ativo.",
+    sidebarShowPinnedObjects: "Mostrar objetos fixados no topo da barra lateral",
+    sidebarShowPinnedObjectsDescription: "Mostra um resumo recolhível de bancos de dados e tabelas fixados no topo da barra lateral (recolhido por padrão). Desativar oculta apenas o resumo, sem afetar a fixação em cada conexão ou lista de bancos.",
     sidebarShowConnectionEndpoints: "Mostrar servidor e conta após o nome da conexão",
     sidebarShowConnectionEndpointsDescription: "Acrescenta servidor:porta{'@'}conta após cada nome de conexão na barra lateral para diferenciá-las.",
     sidebarHoverEnabled: "Expandir a barra lateral ao passar pela borda",
@@ -11925,6 +11927,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "Colore a coluna inteira conforme a definição da coluna na página de dados da tabela e nos resultados de consulta com metadados de colunas resolvidos. Quando duas regras se aplicam ao mesmo tempo, a cor da chave primária prevalece.",
     dataGridPrimaryKeyColumnColor: "Coluna de chave primária",
     dataGridNotNullColumnColor: "Coluna não nula (NOT NULL)",
+    duplicateTabTitleModeNone: "Não diferenciar",
+    duplicateTabTitleModeNoneDescription: "Não adiciona automaticamente números de sequência nem sufixos com o nome da conexão; mantém o título original (sufixos personalizados definidos manualmente ainda serão exibidos).",
   },
   driverStore: {
     jreDirRemoveFailed: "Não foi possível remover o diretório JRE antigo: {path} (erro original: {error})",

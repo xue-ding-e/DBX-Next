@@ -1489,12 +1489,14 @@ mod tests {
         ) -> Result<QueryResult, String> {
             assert!(matches!(command, MongoCommand::Insert { collection, .. } if collection == "products"));
             Ok(QueryResult {
+                deferred_large_value_cells: Vec::new(),
                 columns: Vec::new(),
                 column_types: Vec::new(),
                 column_sortables: Vec::new(),
                 spatial_columns: vec![],
                 spatial_values: vec![],
                 rows: Vec::new(),
+                raw_key_cells: Vec::new(),
                 affected_rows: 2,
                 execution_time_ms: 0,
                 server_execute_time_us: None,
@@ -1626,12 +1628,14 @@ mod tests {
     #[test]
     fn format_query_renders_server_messages_in_table_output() {
         let mut result = QueryResult {
+            deferred_large_value_cells: Vec::new(),
             columns: Vec::new(),
             column_types: Vec::new(),
             column_sortables: Vec::new(),
             spatial_columns: vec![],
             spatial_values: vec![],
             rows: Vec::new(),
+            raw_key_cells: Vec::new(),
             affected_rows: 1,
             execution_time_ms: 0,
             server_execute_time_us: None,
@@ -1899,12 +1903,14 @@ mod tests {
     fn indexed_batch_result(statement_index: Option<usize>, value: i32) -> BatchStatementResult {
         BatchStatementResult {
             result: QueryResult {
+                deferred_large_value_cells: Vec::new(),
                 columns: vec!["value".to_string()],
                 column_types: Vec::new(),
                 column_sortables: Vec::new(),
                 spatial_columns: Vec::new(),
                 spatial_values: Vec::new(),
                 rows: vec![vec![json!(value)]],
+                raw_key_cells: Vec::new(),
                 affected_rows: 0,
                 execution_time_ms: 0,
                 server_execute_time_us: None,

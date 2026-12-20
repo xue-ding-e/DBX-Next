@@ -355,6 +355,9 @@ mod tests {
                       "inputSchema": { "type": "object", "properties": { "connectionId": { "type": "string" }, "subject": { "type": "string" } } },
                       "annotations": { "readOnlyHint": false } }
                 ] })),
+                scope: None,
+                scope_list_method: None,
+                toolsets: std::collections::BTreeMap::new(),
                 },
                 PluginToolProvider {
                     plugin_id: "org.example.metrics".into(),
@@ -364,6 +367,9 @@ mod tests {
                     "inputSchema": { "type": "object", "properties": { "connectionId": { "type": "string" }, "target": { "type": "string" } } },
                     "annotations": { "readOnlyHint": true }
                 }] })),
+                scope: None,
+                scope_list_method: None,
+                toolsets: std::collections::BTreeMap::new(),
                 },
             ])
         }

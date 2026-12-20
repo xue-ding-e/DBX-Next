@@ -10220,6 +10220,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "사이드바 가로 스크롤을 허용하여 긴 테이블, 뷰, 컬렉션 이름을 전체로 표시합니다.",
     sidebarShowGroupConnectionCounts: "사이드바 그룹에 연결 수 표시",
     sidebarShowGroupConnectionCountsDescription: "하위 그룹을 포함한 연결 수를 표시합니다. 개수는 현재 사이드바 필터를 따릅니다.",
+    sidebarShowPinnedObjects: "사이드바 상단에 고정된 객체 표시",
+    sidebarShowPinnedObjectsDescription: "고정된 데이터베이스와 테이블의 접을 수 있는 요약 목록을 사이드바 상단에 표시합니다(기본적으로 접힘). 끄면 요약 영역만 숨겨지며 각 연결이나 데이터베이스 목록의 고정 상태에는 영향을 주지 않습니다.",
     sidebarShowConnectionEndpoints: "연결 이름 뒤에 서버와 계정 표시",
     sidebarShowConnectionEndpointsDescription: "사이드바의 연결 이름 뒤에 서버:포트{'@'}계정을 표시하여 연결을 구별하기 쉽게 합니다.",
     sidebarHoverEnabled: "가장자리 호버 시 사이드바 자동 펼치기",
@@ -11628,6 +11630,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "테이블 데이터 페이지와 구문 분석된 열 메타데이터의 쿼리 결과에서 열 정의에 따라 전체 열에 색을 적용합니다. 두 규칙을 동시에 만족하는 경우 기본 키 색상이 우선합니다.",
     dataGridPrimaryKeyColumnColor: "기본 키 열",
     dataGridNotNullColumnColor: "비어 있지 않은(NOT NULL) 열",
+    duplicateTabTitleModeNone: "구분 안 함",
+    duplicateTabTitleModeNoneDescription: "순번이나 연결 이름 접미사를 자동으로 추가하지 않고 원래 제목을 유지합니다(수동으로 설정한 사용자 지정 접미사는 계속 표시됩니다).",
   },
   driverStore: {
     jreDirRemoveFailed: "이전 JRE 디렉터리 제거 실패: {path} (원래 오류: {error})",

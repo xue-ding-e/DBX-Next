@@ -8577,6 +8577,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "Yan paneldə üfüqi sürüşdürməyə icazə verərək uzun cədvəl, görünüş və kolleksiya adlarını tam göstər.",
     sidebarShowGroupConnectionCounts: "Qruplardakı bağlantı sayını göstər",
     sidebarShowGroupConnectionCountsDescription: "Yan paneldə alt qruplar daxil olmaqla bağlantı sayını göstərir. Say cari filtrə uyğun dəyişir.",
+    sidebarShowPinnedObjects: "Yan panelin yuxarısında bərkidilmiş obyektləri göstər",
+    sidebarShowPinnedObjectsDescription: "Yan panelin yuxarısında bərkidilmiş verilənlər bazaları və cədvəllərin yığıla bilən xülasəsini göstərir (susmaya görə yığılı). Söndürmək yalnız bu xülasəni gizlədir və hər bağlantı və ya baza siyahısındakı bərkitməyə təsir etmir.",
     sidebarShowConnectionEndpoints: "Bağlantı adından sonra server və hesabı göstər",
     sidebarShowConnectionEndpointsDescription: "Bağlantıları ayırd etmək üçün yan paneldə hər bağlantı adından sonra server:port{'@'}hesab göstər.",
     sidebarHoverEnabled: "Kənara yaxınlaşdıqda yan paneli avtomatik aç",
@@ -9906,6 +9908,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "Cədvəl məlumatları səhifəsində və təhlil edilmiş sütun metaməlumatları olan sorğu nəticələrində bütün sütunu sütun tərifinə uyğun olaraq rəngləndirin. Eyni anda hər iki qayda təmin edildikdə, əsas açarın rəngi əsas götürülür.",
     dataGridPrimaryKeyColumnColor: "Əsas açar sütunu",
     dataGridNotNullColumnColor: "Boş olmayan (NOT NULL) sütun",
+    duplicateTabTitleModeNone: "Fərqləndirmə yoxdur",
+    duplicateTabTitleModeNoneDescription: "Avtomatik olaraq nömrə və ya bağlantı adı şəkilçisi əlavə etmir və orijinal başlığı saxlayır (əl ilə təyin edilmiş fərdi şəkilçilər yenə də göstərilir).",
   },
   driverStore: {
     jreDirRemoveFailed: "Köhnə JRE qovluğunu silmək mümkün olmadı: {path} (ilkin xəta: {error})",

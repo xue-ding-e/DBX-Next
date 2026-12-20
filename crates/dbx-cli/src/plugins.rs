@@ -233,6 +233,9 @@ mod tests {
                     { "name": "inspect", "description": "Read status", "inputSchema": { "type": "object", "properties": { "detail": { "type": "boolean" } } }, "annotations": { "readOnlyHint": true } },
                     { "name": "change", "description": "Change status", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": false } }
                 ] })),
+                scope: None,
+                scope_list_method: None,
+                toolsets: std::collections::BTreeMap::new(),
             }])
         }
 

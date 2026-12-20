@@ -1173,6 +1173,7 @@ const editSidebarObjectInfoMode = ref<SidebarObjectInfoMode>(settingsStore.edito
 const editSidebarAllowHorizontalScroll = ref(settingsStore.editorSettings.sidebarAllowHorizontalScroll);
 const editSidebarShowConnectionEndpoints = ref(settingsStore.editorSettings.sidebarShowConnectionEndpoints);
 const editSidebarShowGroupConnectionCounts = ref(settingsStore.editorSettings.sidebarShowGroupConnectionCounts);
+const editSidebarShowPinnedObjects = ref(settingsStore.editorSettings.sidebarShowPinnedObjects);
 const editSidebarHoverEnabled = ref(settingsStore.editorSettings.sidebarHoverEnabled);
 const editSidebarHoverDelay = ref(settingsStore.editorSettings.sidebarHoverDelay);
 const editSidebarShowTooltips = ref(settingsStore.editorSettings.sidebarShowTooltips);
@@ -1266,7 +1267,16 @@ const deepLinkConnectionConfirmModeDescriptionKey = computed(() => {
 
   return "deepLinkConnectionConfirmModeAlwaysDescription";
 });
-const duplicateTabTitleModeDescriptionKey = computed(() => (editDuplicateTabTitleMode.value === "connection" ? "duplicateTabTitleModeConnectionDescription" : "duplicateTabTitleModeOrdinalDescription"));
+const duplicateTabTitleModeDescriptionKey = computed(() => {
+  switch (editDuplicateTabTitleMode.value) {
+    case "connection":
+      return "duplicateTabTitleModeConnectionDescription";
+    case "none":
+      return "duplicateTabTitleModeNoneDescription";
+  }
+
+  return "duplicateTabTitleModeOrdinalDescription";
+});
 const connectionTabTitleFormatDescriptionKey = computed(() => (editConnectionTabTitleFormat.value === "user-at-connection" ? "connectionTabTitleFormatUserAtConnectionDescription" : "connectionTabTitleFormatConnectionDescription"));
 const normalizedEditTableColumnTemplateFields = computed(() => tableColumnTemplateRowsToSettings(editTableColumnTemplateRows.value));
 const presetHiddenCommonColumnNames = computed(() => resolveHiddenCommonColumnNames({ tableColumnTemplateFields: normalizedEditTableColumnTemplateFields.value }).join("\n"));
@@ -1605,6 +1615,7 @@ function currentEditorSettingsDraft(): EditorSettingsDraft {
     sidebarAllowHorizontalScroll: editSidebarAllowHorizontalScroll.value,
     sidebarShowConnectionEndpoints: editSidebarShowConnectionEndpoints.value,
     sidebarShowGroupConnectionCounts: editSidebarShowGroupConnectionCounts.value,
+    sidebarShowPinnedObjects: editSidebarShowPinnedObjects.value,
     sidebarHoverEnabled: editSidebarHoverEnabled.value,
     sidebarHoverDelay: editSidebarHoverDelay.value,
     sidebarShowTooltips: editSidebarShowTooltips.value,
@@ -2489,6 +2500,7 @@ function syncEditorSettingsDraftFromStore() {
   editSidebarAllowHorizontalScroll.value = settingsStore.editorSettings.sidebarAllowHorizontalScroll;
   editSidebarShowConnectionEndpoints.value = settingsStore.editorSettings.sidebarShowConnectionEndpoints;
   editSidebarShowGroupConnectionCounts.value = settingsStore.editorSettings.sidebarShowGroupConnectionCounts;
+  editSidebarShowPinnedObjects.value = settingsStore.editorSettings.sidebarShowPinnedObjects;
   editSidebarHoverEnabled.value = settingsStore.editorSettings.sidebarHoverEnabled;
   editSidebarHoverDelay.value = settingsStore.editorSettings.sidebarHoverDelay;
   editSidebarShowTooltips.value = settingsStore.editorSettings.sidebarShowTooltips;
@@ -2695,6 +2707,7 @@ const editorSettingsDraftRefs: EditorSettingsDraftRefMap = {
   sidebarAllowHorizontalScroll: editSidebarAllowHorizontalScroll,
   sidebarShowConnectionEndpoints: editSidebarShowConnectionEndpoints,
   sidebarShowGroupConnectionCounts: editSidebarShowGroupConnectionCounts,
+  sidebarShowPinnedObjects: editSidebarShowPinnedObjects,
   sidebarHoverEnabled: editSidebarHoverEnabled,
   sidebarHoverDelay: editSidebarHoverDelay,
   sidebarShowTooltips: editSidebarShowTooltips,
@@ -3367,6 +3380,7 @@ function resetDefaultsForTab(tab: SettingsCategory) {
     editSidebarAllowHorizontalScroll.value = DEFAULT_EDITOR_SETTINGS.sidebarAllowHorizontalScroll;
     editSidebarShowConnectionEndpoints.value = DEFAULT_EDITOR_SETTINGS.sidebarShowConnectionEndpoints;
     editSidebarShowGroupConnectionCounts.value = DEFAULT_EDITOR_SETTINGS.sidebarShowGroupConnectionCounts;
+    editSidebarShowPinnedObjects.value = DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects;
     editSidebarHoverEnabled.value = DEFAULT_EDITOR_SETTINGS.sidebarHoverEnabled;
     editSidebarHoverDelay.value = DEFAULT_EDITOR_SETTINGS.sidebarHoverDelay;
     editSidebarShowTooltips.value = DEFAULT_EDITOR_SETTINGS.sidebarShowTooltips;
@@ -3642,6 +3656,7 @@ function resetAllDefaults() {
   editSidebarAllowHorizontalScroll.value = DEFAULT_EDITOR_SETTINGS.sidebarAllowHorizontalScroll;
   editSidebarShowConnectionEndpoints.value = DEFAULT_EDITOR_SETTINGS.sidebarShowConnectionEndpoints;
   editSidebarShowGroupConnectionCounts.value = DEFAULT_EDITOR_SETTINGS.sidebarShowGroupConnectionCounts;
+  editSidebarShowPinnedObjects.value = DEFAULT_EDITOR_SETTINGS.sidebarShowPinnedObjects;
   editSidebarHoverEnabled.value = DEFAULT_EDITOR_SETTINGS.sidebarHoverEnabled;
   editSidebarHoverDelay.value = DEFAULT_EDITOR_SETTINGS.sidebarHoverDelay;
   editSidebarShowTooltips.value = DEFAULT_EDITOR_SETTINGS.sidebarShowTooltips;
@@ -10864,6 +10879,15 @@ onUnmounted(() => {
                 </div>
                 <Switch id="sidebar-pin-default-database" v-model="editSidebarPinDefaultDatabase" />
               </div>
+              <div data-settings-search-id="sidebar-show-pinned-objects" :class="['settings-item flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2', settingsSearchTargetClass('sidebar-show-pinned-objects')]">
+                <div class="flex items-center gap-2">
+                  <Label for="sidebar-show-pinned-objects">{{ t("settings.sidebarShowPinnedObjects") }}</Label>
+                  <HelpTooltip :label="t('settings.sidebarShowPinnedObjects')">
+                    {{ t("settings.sidebarShowPinnedObjectsDescription") }}
+                  </HelpTooltip>
+                </div>
+                <Switch id="sidebar-show-pinned-objects" v-model="editSidebarShowPinnedObjects" />
+              </div>
               <div class="settings-item space-y-2 rounded-md border bg-muted/20 px-3 py-2">
                 <div class="flex items-center gap-2">
                   <Label for="open-tabs-restore-mode">{{ t("settings.openTabsRestoreMode") }}</Label>
@@ -11001,6 +11025,7 @@ onUnmounted(() => {
                   <SelectContent>
                     <SelectItem value="ordinal">{{ t("settings.duplicateTabTitleModeOrdinal") }}</SelectItem>
                     <SelectItem value="connection">{{ t("settings.duplicateTabTitleModeConnection") }}</SelectItem>
+                    <SelectItem value="none">{{ t("settings.duplicateTabTitleModeNone") }}</SelectItem>
                   </SelectContent>
                 </Select>
                 <p class="text-xs text-muted-foreground">

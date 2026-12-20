@@ -64,6 +64,9 @@ impl DbxBackend for Backend {
                 { "name": "local", "annotations": { "readOnlyHint": true },
                   "inputSchema": { "type": "object", "x-dbx-connection": "none" } }
             ] })),
+            scope: None,
+            scope_list_method: None,
+            toolsets: std::collections::BTreeMap::new(),
             })
             .collect())
     }

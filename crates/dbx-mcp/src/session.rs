@@ -253,11 +253,16 @@ mod ttl_tests {
     async fn longer_ttl_preserves_sessions_beyond_thirty_minutes_and_resolve_refreshes_idle_time() {
         let store = store_with_ttl("43200");
         let session = store.open("conn-1", "analytics").await.into_parts().0.unwrap();
+        let now = Instant::now();
+        let can_force_expire = now.checked_sub(store.idle_ttl + Duration::from_secs(1)).is_some();
         store.state.lock().await.active.get_mut(&session.id).unwrap().last_used =
-            Instant::now() - Duration::from_secs(3600);
+            now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         let (resolved, expired) = store.resolve(&session.id).await.into_parts();
         assert!(expired.is_empty());
         assert!(resolved.unwrap().last_used.elapsed() < Duration::from_secs(1));
+        if !can_force_expire {
+            return;
+        }
         store.expire_for_test(&session.id).await;
         let (resolved, expired) = store.resolve(&session.id).await.into_parts();
         assert!(resolved.is_none());

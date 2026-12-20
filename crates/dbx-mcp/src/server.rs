@@ -5932,6 +5932,9 @@ mod tests {
             plugin_id: plugin_id.to_string(),
             plugin_name: plugin_name.to_string(),
             tools: dbx_core::ai::plugin_tools::parse_tool_list(&tools),
+            scope: None,
+            scope_list_method: None,
+            toolsets: std::collections::BTreeMap::new(),
         }
     }
 

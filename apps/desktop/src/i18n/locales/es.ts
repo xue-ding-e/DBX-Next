@@ -10346,6 +10346,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "Muestra completos los nombres largos de tablas, vistas y colecciones permitiendo desplazamiento horizontal en la barra lateral.",
     sidebarShowGroupConnectionCounts: "Mostrar el número de conexiones por grupo",
     sidebarShowGroupConnectionCountsDescription: "Muestra cuántas conexiones contiene cada grupo de la barra lateral, incluidos los subgrupos. El recuento sigue el filtro activo.",
+    sidebarShowPinnedObjects: "Mostrar objetos fijados en la parte superior de la barra lateral",
+    sidebarShowPinnedObjectsDescription: "Muestra un resumen plegable de bases de datos y tablas fijadas en la parte superior de la barra lateral (plegado por defecto). Al desactivarlo, se oculta el resumen sin afectar el fijado dentro de cada conexión o base de datos.",
     sidebarShowConnectionEndpoints: "Mostrar servidor y cuenta tras el nombre de la conexión",
     sidebarShowConnectionEndpointsDescription: "Añade servidor:puerto{'@'}cuenta tras cada nombre de conexión en la barra lateral para distinguir las conexiones.",
     sidebarHoverEnabled: "Expandir la barra lateral al pasar por el borde",
@@ -11808,6 +11810,8 @@ export default withEnglishFallback({
     shortcutGoToLastEditLocation: "Ir a la última ubicación de edición",
     shortcutToggleLineCommentAndAdvance: "Alternar comentario de línea y pasar a la línea siguiente",
     mcpToolQuery: "Ejecutar consulta SQL de solo lectura",
+    duplicateTabTitleModeNone: "Sin distinción",
+    duplicateTabTitleModeNoneDescription: "No añade automáticamente un número de orden ni un sufijo con el nombre de la conexión; conserva el título original (los sufijos personalizados establecidos manualmente seguirán apareciendo).",
   },
   driverStore: {
     jreDirRemoveFailed: "No se pudo eliminar el directorio JRE antiguo: {path} (error original: {error})",

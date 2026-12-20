@@ -12052,6 +12052,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "แสดงชื่อตาราง View และ Collection แบบเต็ม โดยอนุญาตให้ Sidebar เลื่อนแนวนอน",
     sidebarShowGroupConnectionCounts: "แสดงจำนวนการเชื่อมต่อในแต่ละกลุ่ม",
     sidebarShowGroupConnectionCountsDescription: "แสดงจำนวนการเชื่อมต่อในกลุ่มบนแถบด้านข้าง รวมถึงกลุ่มย่อย โดยนับตามตัวกรองที่ใช้งานอยู่",
+    sidebarShowPinnedObjects: "แสดงวัตถุที่ปักหมุดไว้ด้านบนของแถบด้านข้าง",
+    sidebarShowPinnedObjectsDescription: "แสดงส่วนสรุปฐานข้อมูลและตารางที่ปักหมุดไว้ด้านบนของแถบด้านข้าง (พับเก็บไว้ตามค่าเริ่มต้น) การปิดจะซ่อนเฉพาะส่วนสรุปนี้โดยไม่กระทบการปักหมุดภายในรายการเชื่อมต่อหรือฐานข้อมูล",
     sidebarShowConnectionEndpoints: "แสดงเซิร์ฟเวอร์และบัญชีหลังชื่อการเชื่อมต่อ",
     sidebarShowConnectionEndpointsDescription: "แสดง เซิร์ฟเวอร์:พอร์ต{'@'}บัญชี ต่อท้ายชื่อการเชื่อมต่อใน Sidebar เพื่อแยกแยะการเชื่อมต่อ",
     sidebarHoverEnabled: "ขยายแถบด้านข้างเมื่อวางเมาส์ที่ขอบ",
@@ -13482,6 +13484,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "ในหน้าแสดงข้อมูลตารางและผลลัพธ์คิวรีที่มีเมทาดาทาคอลัมน์ที่แยกวิเคราะห์แล้ว ให้ระบายสีทั้งคอลัมน์ตามคำจำกัดความของคอลัมน์ เมื่อตรงตามกฎทั้งสองข้อพร้อมกัน ให้ใช้สีของคีย์หลักเป็นหลัก",
     dataGridPrimaryKeyColumnColor: "คอลัมน์คีย์หลัก",
     dataGridNotNullColumnColor: "คอลัมน์ที่ไม่เป็นค่าว่าง (NOT NULL)",
+    duplicateTabTitleModeNone: "ไม่แยกแยะ",
+    duplicateTabTitleModeNoneDescription: "จะไม่เพิ่มหมายเลขลำดับหรือคำต่อท้ายชื่อการเชื่อมต่อโดยอัตโนมัติ และคงชื่อเดิมไว้ (คำต่อท้ายแบบกำหนดเองที่ตั้งไว้ด้วยตนเองจะยังคงแสดงอยู่)",
   },
   driverStore: {
     jreDirRemoveFailed: "ลบไดเรกทอรี JRE เก่าไม่สำเร็จ: {path} (ข้อผิดพลาดเดิม: {error})",

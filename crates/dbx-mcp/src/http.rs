@@ -277,12 +277,14 @@ mod tests {
             }
             Ok(TransactionIoSuccess {
                 result: dbx_core::db::QueryResult {
+                    deferred_large_value_cells: Vec::new(),
                     columns: Vec::new(),
                     column_types: Vec::new(),
                     column_sortables: Vec::new(),
                     spatial_columns: Vec::new(),
                     spatial_values: Vec::new(),
                     rows: Vec::new(),
+                    raw_key_cells: Vec::new(),
                     affected_rows: 0,
                     execution_time_ms: 0,
                     server_execute_time_us: None,

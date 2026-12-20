@@ -8495,6 +8495,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "Yatay kenar çubuğu kaydırmasına izin vererek uzun tablo, görünüm ve koleksiyon adlarını tam göster.",
     sidebarShowGroupConnectionCounts: "Kenar çubuğunda grup bağlantı sayılarını göster",
     sidebarShowGroupConnectionCountsDescription: "Alt gruplar dahil her gruptaki bağlantı sayısını gösterir. Sayı etkin kenar çubuğu filtresine göre değişir.",
+    sidebarShowPinnedObjects: "Kenar çubuğunun üstünde sabitlenen nesneleri göster",
+    sidebarShowPinnedObjectsDescription: "Kenar çubuğunun üstünde sabitlenmiş veritabanları ve tabloların daraltılabilir bir özetini gösterir (varsayılan olarak daraltılmış). Kapatıldığında yalnızca bu özet gizlenir; bağlantı veya veritabanı listelerindeki sabitleme etkilenmez.",
     sidebarShowConnectionEndpoints: "Bağlantı adından sonra sunucu ve hesabı göster",
     sidebarShowConnectionEndpointsDescription: "Bağlantıları ayırt etmek için kenar çubuğundaki her bağlantı adından sonra sunucu:port{'@'}hesap gösterir.",
     sidebarHoverEnabled: "Kenara gelindiğinde yan çubuğu otomatik genişlet",
@@ -9800,6 +9802,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "Tablo verileri sayfasında ve çözümlenmiş sütun meta verilerine sahip sorgu sonuçlarında, sütun tanımına göre tüm sütunu renklendirin. İki kural aynı anda karşılanırsa birincil anahtar rengi esas alınır.",
     dataGridPrimaryKeyColumnColor: "Birincil anahtar sütunu",
     dataGridNotNullColumnColor: "NULL olmayan (NOT NULL) sütun",
+    duplicateTabTitleModeNone: "Ayrım yok",
+    duplicateTabTitleModeNoneDescription: "Otomatik olarak sıra numarası veya bağlantı adı son eki eklemez; özgün başlığı korur (manuel olarak ayarlanmış özel son ekler yine de görüntülenir).",
   },
   driverStore: {
     jreDirRemoveFailed: "Eski JRE dizini kaldırılamadı: {path} (özgün hata: {error})",

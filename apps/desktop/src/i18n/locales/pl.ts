@@ -9778,6 +9778,8 @@ export default withEnglishFallback({
     sidebarAllowHorizontalScrollDescription: "Pokazuj długie nazwy tabel, widoków i kolekcji w całości, zezwalając na przewijanie w poziomie.",
     sidebarShowGroupConnectionCounts: "Pokaż liczbę połączeń w grupach",
     sidebarShowGroupConnectionCountsDescription: "Wyświetla liczbę połączeń w każdej grupie na pasku bocznym, łącznie z podgrupami. Liczba uwzględnia aktywny filtr.",
+    sidebarShowPinnedObjects: "Pokazuj przypięte obiekty u góry paska bocznego",
+    sidebarShowPinnedObjectsDescription: "Wyświetla zwijaną listę przypiętych baz danych i tabel u góry paska bocznego (domyślnie zwiniętą). Wyłączenie ukrywa tylko to podsumowanie i nie wpływa na przypinanie wewnątrz poszczególnych połączeń ani baz danych.",
     sidebarShowConnectionEndpoints: "Pokazuj serwer i konto po nazwie połączenia",
     sidebarShowConnectionEndpointsDescription: "Dodaje „serwer:port{'@'}konto” po każdej nazwie połączenia na pasku bocznym, aby łatwo je odróżniać.",
     sidebarHoverEnabled: "Rozwijaj pasek boczny po najechaniu na krawędź",
@@ -10800,6 +10802,8 @@ export default withEnglishFallback({
     dataGridStructuralColumnColorsDescription: "Na stronie danych tabeli oraz w wynikach zapytań z rozpoznanymi metadanymi kolumn koloruj całe kolumny zgodnie z definicją kolumny. W przypadku jednoczesnego spełnienia obu reguł pierwszeństwo ma kolor klucza głównego.",
     dataGridPrimaryKeyColumnColor: "Kolumna klucza głównego",
     dataGridNotNullColumnColor: "Kolumna NOT NULL",
+    duplicateTabTitleModeNone: "Bez rozróżniania",
+    duplicateTabTitleModeNoneDescription: "Nie dodawaj automatycznie numeru porządkowego ani sufiksu nazwy połączenia; zachowaj oryginalny tytuł (ręcznie ustawione sufiksy niestandardowe nadal będą wyświetlane).",
   },
   driverStore: {
     jreDirRemoveFailed: "Nie udało się usunąć starego katalogu JRE: {path} (błąd: {error})",

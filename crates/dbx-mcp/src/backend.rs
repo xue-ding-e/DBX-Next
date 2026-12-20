@@ -3572,12 +3572,15 @@ mod tests {
             configured,
             read_only,
             allow_dangerous_sql: false,
+            prompt_high_risk_sql: false,
+            call_confirmation: None,
             allowed_connection_ids: None,
             allowed_group_ids: Vec::new(),
             allowed_tool_names: None,
             connection_policies: Vec::new(),
             group_policies: Vec::new(),
             query_timeout_secs: None,
+            plugin_tools_mode: dbx_core::ai::mcp_access::McpPluginToolsMode::default(),
         }
     }
 

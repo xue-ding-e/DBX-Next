@@ -12161,6 +12161,8 @@ export default withEnglishFallback({
     sidebarHoverEnabledDescription: "Survolez le bord gauche pour ouvrir temporairement la barre latérale repliée. Si désactivé, utilisez le bouton de développement ou le raccourci clavier.",
     sidebarShowGroupConnectionCounts: "Afficher le nombre de connexions par groupe",
     sidebarShowGroupConnectionCountsDescription: "Affiche le nombre de connexions de chaque groupe de la barre latérale, sous-groupes inclus. Le nombre suit le filtre actif.",
+    sidebarShowPinnedObjects: "Afficher les objets épinglés en haut de la barre latérale",
+    sidebarShowPinnedObjectsDescription: "Affiche un résumé pliable des bases de données et tables épinglées en haut de la barre latérale (replié par défaut). La désactivation masque ce résumé sans affecter l'épinglage dans chaque connexion ou liste de bases de données.",
     sidebarShowConnectionEndpoints: "Afficher le serveur et le compte après les noms de connexion",
     sidebarShowConnectionEndpointsDescription: "Ajouter server:port{'@'}account après chaque nom de connexion dans la barre latérale pour différencier les connexions.",
     sidebarShowUserAdmin: "Afficher les entrées Utilisateurs et permissions",
@@ -12285,6 +12287,8 @@ export default withEnglishFallback({
     dataGridPrimaryKeyColumnColor: "Colonne de clé primaire",
     dataGridNotNullColumnColor: "Colonne non nulle (NOT NULL)",
     sqlFormatterLayoutStyleDataGrip: "DataGrip",
+    duplicateTabTitleModeNone: "Aucune distinction",
+    duplicateTabTitleModeNoneDescription: "Ne pas ajouter automatiquement de numéro d'ordre ni de suffixe de nom de connexion, et conserver le titre d'origine (les suffixes personnalisés définis manuellement restent affichés).",
   },
   driverStore: {
     jreDirRemoveFailed: "Échec de la suppression de l'ancien répertoire JRE : {path} (erreur d'origine : {error})",
